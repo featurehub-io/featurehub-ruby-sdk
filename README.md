@@ -413,10 +413,10 @@ All listeners are closed automatically when `config.close` or `repository.close`
 
 ## Using inside popular web servers
 
-Most popular web servers fork processes to handle traffic. Forking kills the Edge connection but preserves the cached repository. Call `force_new_edge_service` in your framework's post-fork hook to restart the connection:
+Most popular web servers fork processes to handle traffic. Forking kills the Edge connection but preserves the cached repository. Call `force_new_edge_service.poll` in your framework's post-fork hook to create a new connection and start it:
 
 ```ruby
-config.force_new_edge_service
+config.force_new_edge_service.poll
 ```
 
 #### Passenger
@@ -426,7 +426,7 @@ In `config.ru`:
 ```ruby
 if defined?(PhusionPassenger)
   PhusionPassenger.on_event(:starting_worker_process) do |forked|
-    App.settings.fh_config.force_new_edge_service if forked
+    App.settings.fh_config.force_new_edge_service.poll if forked
   end
 end
 ```
@@ -435,7 +435,7 @@ end
 
 ```ruby
 on_worker_boot do
-  App.settings.fh_config.force_new_edge_service
+  App.settings.fh_config.force_new_edge_service.poll
 end
 ```
 
@@ -443,7 +443,7 @@ end
 
 ```ruby
 after_fork do |_server, _worker|
-  App.settings.fh_config.force_new_edge_service
+  App.settings.fh_config.force_new_edge_service.poll
 end
 ```
 
@@ -451,7 +451,7 @@ end
 
 ```ruby
 Spring.after_fork do
-  App.settings.fh_config.force_new_edge_service
+  App.settings.fh_config.force_new_edge_service.poll
 end
 ```
 
