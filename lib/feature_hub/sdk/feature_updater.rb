@@ -31,7 +31,7 @@ module FeatureHub
         end
 
         host, @query = edge_url.strip.split("?", 2)
-        @url = "#{host.chomp("/")}/features/#{api_key.strip}"
+        @url = "#{host.sub(%r{/*\z}, "")}/features/#{api_key.strip}"
         @headers = ExtraHeaders.clean(headers).reject { |name, _| name.casecmp?("content-type") }
                                               .merge("content-type" => "application/json")
         @logger = logger

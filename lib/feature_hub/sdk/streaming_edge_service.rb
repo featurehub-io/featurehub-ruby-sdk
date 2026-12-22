@@ -2,6 +2,8 @@
 
 require "ld-eventsource"
 require "json"
+require "monitor"
+require "concurrent-ruby"
 
 module FeatureHub
   module Sdk
@@ -15,6 +17,9 @@ module FeatureHub
         @url = "#{edge_url}features/#{api_keys[0]}"
         @sse_client = nil
         @stopped = false
+        @closed = false
+        # held to look at and change the client, but not to close it or notify the repository
+        @client_lock = Monitor.new
         @extra_headers = ExtraHeaders.clean(headers)
       end
 
@@ -23,14 +28,16 @@ module FeatureHub
       end
 
       def poll
-        start_streaming unless @sse_client || @stopped
+        @client_lock.synchronize { start_streaming unless @sse_client || @stopped || @closed }
       end
 
       def active
         !@sse_client.nil?
       end
 
+      # For good, even if it was not streaming yet
       def close
+        @client_lock.synchronize { @closed = true }
         close_connection
       end
 
@@ -49,13 +56,19 @@ module FeatureHub
       private
 
       def close_connection
-        client = @sse_client
-        @sse_client = nil
-        client&.close
+        client, closed = @client_lock.synchronize do
+          held = [@sse_client, @client_closed]
+          @sse_client = nil
+          held
+        end
+        return if client.nil?
+
+        client.close
+        closed.set
       end
 
       def stop
-        @stopped = true
+        @client_lock.synchronize { @stopped = true }
         close_connection
       end
 
@@ -65,14 +78,30 @@ module FeatureHub
         options = settings.sse_options
         options[:headers] = @extra_headers unless @extra_headers.empty?
         backoff = settings.sse_backoff
+        closed = @client_closed = Concurrent::Event.new
         @sse_client = SSE::Client.new(@url, **options) do |client|
+          end_when_closed(client, closed)
           use_backoff(client, backoff) if backoff
           client.on_event { |event| process_event(event) }
           client.on_error { |error| process_error(error) }
         end
 
-        # the client runs in its own thread, so it can be told to stop before new() returns it
+        # it can be told to stop before new() returns it
         close_connection if @stopped
+      end
+
+      # SSE::Client leaves a connection open if it is closed while waiting to retry, as it looks at whether it is closed
+      # before the wait and not after, or while connecting. This ends the wait, and closes what it has as it ends.
+      def end_when_closed(client, closed)
+        client.define_singleton_method(:sleep) do |seconds|
+          # ends its loop
+          raise StopIteration if closed.wait(seconds)
+        end
+        client.define_singleton_method(:run_stream) do
+          super()
+        ensure
+          close_connection
+        end
       end
 
       # SSE::Client has no option for these

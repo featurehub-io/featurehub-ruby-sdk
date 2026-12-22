@@ -19,6 +19,8 @@ module FeatureHub
         @interval = interval
         @extra_headers = ExtraHeaders.clean(headers)
 
+        # held to look at and change the timer, but not while making a request
+        @task_lock = Monitor.new
         @task = nil
         @polled_once = false
         @cancel = false
@@ -38,7 +40,6 @@ module FeatureHub
 
       # abstract
       def poll
-        @cancel = false
         poll_with_interval
       end
 
@@ -50,7 +51,7 @@ module FeatureHub
         elsif @task.nil?
           poll
         else
-          @task.execution_interval = interval
+          @task&.execution_interval = interval
         end
       end
 
@@ -65,6 +66,7 @@ module FeatureHub
         @context_lock.synchronize { header == @context.to_s }
       end
 
+      # For good, though it still fetches the features of a context it is given
       def close
         cancel_task
       end
@@ -99,42 +101,52 @@ module FeatureHub
       end
 
       def poll_with_interval
-        return if @cancel || !@task.nil? || @stopped
-        return poll_once if @interval.zero?
-
-        @logger&.debug("starting polling for #{determine_request_url}")
-        @task = Concurrent::TimerTask.new(execution_interval: @interval, run_now: false) do
-          get_updates
-        end
+        return unless @interval.zero? ? first_poll? : create_task?
 
         get_updates
 
-        @task&.execute # could have been shutdown
+        @task_lock.synchronize { @task&.execute } # could have been shutdown
+      end
+
+      # Returns false if there is a timer already, or there is not to be one
+      def create_task?
+        @task_lock.synchronize do
+          return false if @cancel || @task || @stopped
+
+          @logger&.debug("starting polling for #{determine_request_url}")
+          @task = Concurrent::TimerTask.new(execution_interval: @interval, run_now: false) do
+            get_updates unless @cancel
+          end
+          true
+        end
       end
 
       # An interval of 0: `build` polls too, so later calls have to do nothing
-      def poll_once
-        return if @polled_once
+      def first_poll?
+        @task_lock.synchronize do
+          return false if @cancel || @polled_once || @stopped
 
-        @polled_once = true
-        get_updates
+          @polled_once = true
+        end
       end
 
       def cancel_task
-        @cancel = true
+        @task_lock.synchronize { @cancel = true }
         shutdown_task
       end
 
       def stopped_task
-        @stopped = true
+        @task_lock.synchronize { @stopped = true }
         shutdown_task
       end
 
       def shutdown_task
-        return if @task.nil?
-
-        @task.shutdown
-        @task = nil
+        task = @task_lock.synchronize do
+          held = @task
+          @task = nil
+          held
+        end
+        task&.shutdown
       end
 
       # rubocop:disable Naming/AccessorMethodName

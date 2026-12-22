@@ -167,6 +167,11 @@ module FeatureHub
       def as_list(value)
         value.is_a?(Array) ? value : [value]
       end
+
+      # A config gives a Proc for its connection at the time, which is nil once it is closed
+      def connection
+        @edge.is_a?(Proc) ? @edge.call : @edge
+      end
     end
 
     # represents the strategies being evaluated locally
@@ -179,7 +184,7 @@ module FeatureHub
       end
 
       def build
-        @edge&.poll
+        connection&.poll
         self
       end
 
@@ -188,7 +193,7 @@ module FeatureHub
       end
 
       def feature(key)
-        EdgeService.refresh(@edge, @logger)
+        EdgeService.refresh(connection, @logger)
         super
       end
     end
@@ -201,17 +206,20 @@ module FeatureHub
         @edge = edge
         @logger = logger
         @old_header = nil
+        # the connection that was given it
+        @told = nil
       end
 
       def build
-        return self unless @edge
+        edge = connection
+        return self unless edge
 
         new_header = ContextHeader.x_featurehub_header(@attributes)
 
         if @old_header.nil? && new_header.empty?
-          @edge.poll
+          edge.poll
         else
-          change_context(new_header)
+          change_context(edge, new_header)
         end
 
         self
@@ -222,24 +230,25 @@ module FeatureHub
       end
 
       def feature(key)
-        EdgeService.refresh(@edge, @logger)
+        EdgeService.refresh(connection, @logger)
         super
       end
 
       private
 
-      def change_context(new_header)
+      def change_context(edge, new_header)
         # another context, or this one before, may have asked for the same
-        current = @edge.respond_to?(:current_context?) && @edge.current_context?(new_header)
-        return if new_header == @old_header && !current
+        current = edge.respond_to?(:current_context?) && edge.current_context?(new_header)
+        return if new_header == @old_header && edge.equal?(@told) && !current
 
         # raises if the context cannot be used, before anything has changed
-        @edge.check_context(new_header) if @edge.respond_to?(:check_context)
+        edge.check_context(new_header) if edge.respond_to?(:check_context)
 
         @old_header = new_header
+        @told = edge
         @repo.not_ready! unless current
         # if it is the current one, this waits for its features, or asks again if they could not be fetched
-        @edge.context_change(new_header)
+        edge.context_change(new_header)
       end
     end
   end

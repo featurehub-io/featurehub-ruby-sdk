@@ -101,6 +101,12 @@ ETag again.
 - every 4xx response now stops polling or streaming for good, where only 400 and 404 stopped polling, and the next
 `build` started it again. `config.force_new_edge_service.poll` starts a new connection.
 - the polling interval is always the one you set. It is no longer changed by a `Cache-Control` header.
+- fix: threads that created their first context at the same moment could each open a stream, and `config.close` closed
+only one. There is now one connection, however many threads start it.
+- fix: building a context after `config.close` connected again. Now nothing does, and a context made before
+`config.force_new_edge_service` uses the new connection. An edge service that has been closed stays closed.
+- fix: a stream closed while connecting, or waiting to retry, could stay open.
+- fix: an Edge URL that ended with more than one slash was not found.
 - fix: streaming ignored FeatureHub saying that an environment is stale, or that the connection has failed.
 - fix: a feature that did not say whether it was locked was treated as missing. A feature without a version or type is
 skipped, rather than raising an error. This includes any that your tests give to `repository.notify`.

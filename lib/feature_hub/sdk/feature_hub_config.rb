@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "monitor"
+
 module FeatureHub
   module Sdk
     # interface style definition for all edge services
@@ -19,7 +21,7 @@ module FeatureHub
       # abstract
       def context_change(new_header) end
 
-      # abstract
+      # abstract. A connection that has been closed is never opened again: the config makes another.
       def close; end
 
       # Called when a feature is asked for: only passive polling does anything
@@ -76,6 +78,8 @@ module FeatureHub
         @repository = repository || FeatureHub::Sdk::FeatureHubRepository.new(nil, @logger)
 
         @closed = false
+        # held to look at and change the connection, but not to use or close it, which can call the application
+        @edge_lock = Monitor.new
         @extra_headers = {}
         @read_only = false
         @read_only_store = nil
@@ -148,16 +152,12 @@ module FeatureHub
       end
 
       def init
-        get_or_create_edge_service.poll
+        get_or_create_edge_service&.poll
         self
       end
 
       def force_new_edge_service
-        if @edge_service
-          @edge_service&.close
-          @edge_service = nil
-        end
-
+        take_edge_service&.close
         get_or_create_edge_service
       end
 
@@ -170,9 +170,10 @@ module FeatureHub
                 "read-only mode needs a RedisSessionStore or MemcacheSessionStore, created with this config"
         end
 
-        @edge_service = create_edge_service if @edge_service.nil?
-
-        @edge_service
+        @edge_lock.synchronize do
+          @edge_service = create_edge_service if @edge_service.nil? && !@closed
+          @edge_service
+        end
       end
       # rubocop:enable Naming/AccessorMethodName
 
@@ -180,12 +181,11 @@ module FeatureHub
         return nil if @closed
         return @edge_service_provider if edge_provider.nil?
 
-        @edge_service_provider = edge_provider
-
-        if @edge_service
-          @edge_service&.close
-          @edge_service = nil
+        previous = @edge_lock.synchronize do
+          @edge_service_provider = edge_provider
+          take_edge_service
         end
+        previous&.close
 
         edge_provider
       end
@@ -215,8 +215,7 @@ module FeatureHub
 
       def new_context
         get_or_create_edge_service
-
-        edge_service = @closed ? nil : @edge_service
+        edge_service = -> { @edge_service || get_or_create_edge_service }
 
         if @client_evaluated
           ClientEvalFeatureContext.new(@repository, edge_service, @logger)
@@ -236,14 +235,14 @@ module FeatureHub
       end
 
       def close_edge
-        return if @closed
+        edge_service = @edge_lock.synchronize do
+          return if @closed
 
+          @closed = true
+          take_edge_service
+        end
         @logger&.info("[featurehubsdk] edge now closed")
-        @closed = true
-        return if @edge_service.nil?
-
-        @edge_service.close
-        @edge_service = nil
+        edge_service&.close
       end
 
       def environment_id
@@ -260,6 +259,14 @@ module FeatureHub
         @edge_url = nil
         @api_keys = [api_key]
         @client_evaluated = true
+      end
+
+      def take_edge_service
+        @edge_lock.synchronize do
+          edge_service = @edge_service
+          @edge_service = nil
+          edge_service
+        end
       end
 
       def create_edge_service
@@ -335,11 +342,7 @@ module FeatureHub
       end
 
       def parse_edge_url(edge_url)
-        if edge_url[-1] == "/"
-          edge_url
-        else
-          "#{edge_url}/"
-        end
+        edge_url.sub(%r{/*\z}, "/")
       end
     end
   end

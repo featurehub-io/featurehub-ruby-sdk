@@ -1,0 +1,217 @@
+# frozen_string_literal: true
+
+require_relative "../../support/environment"
+require_relative "../../support/fake_edge"
+
+# featurehub-protocol.yaml transport.one_connection
+RSpec.describe "one connection" do
+  include EnvironmentHelper
+
+  let(:key) { "omuco/isaan/ling*orm" }
+  let(:opened) { Queue.new }
+  let(:dropped) { Queue.new }
+  let(:stream) { ->(request) { request.stream("event: features\nid: 1\ndata: #{features}\n\n") } }
+  let(:features) { '[{"id":"1","key":"shop","version":1,"type":"STRING","value":"ling","l":false}]' }
+  # sends the features and is then silent, until the client goes
+  let(:edge) do
+    FakeEdge.new do |request|
+      opened << request.target
+      next [200, {}, ""] if request.verb == "PUT"
+      next [200, {}, "[{\"features\": #{features}}]"] if request.target.include?("?apiKey")
+
+      answer = stream.call(request)
+      next answer if answer
+
+      request.socket.read
+      dropped << true
+      nil
+    end
+  end
+  let(:config) { FeatureHub::Sdk::FeatureHubConfig.new(edge.url, [key]) }
+
+  after do
+    config.close
+    edge.close
+  end
+
+  def wait_until
+    150.times do
+      return if yield
+
+      sleep(0.02)
+    end
+    raise "it did not happen"
+  end
+
+  # Makes the gap between a check and what it guards wide enough for every thread to be in it
+  def slow_down(type)
+    allow(type).to receive(:new).and_wrap_original do |original, *args, **options, &block|
+      sleep(0.02)
+      original.call(*args, **options, &block)
+    end
+  end
+
+  def all_at_once(&block)
+    gate = Queue.new
+    threads = Array.new(20) { Thread.new { gate.pop && block.call } }
+    20.times { gate << true }
+    threads.each(&:join)
+  end
+
+  describe "from 20 threads at once" do
+    it "is one stream, which close ends" do
+      slow_down(FeatureHub::Sdk::StreamingEdgeService)
+      slow_down(SSE::Client)
+      all_at_once { config.new_context.user_key("orm").build }
+      wait_until { config.repository.ready? }
+      sleep(0.1)
+      expect(opened.size).to eq(1)
+      config.close
+      wait_until { dropped.size == 1 }
+    end
+
+    it "is one timer, which close ends" do
+      config.use_polling_edge_service(0.1)
+      slow_down(FeatureHub::Sdk::PollingEdgeService)
+      slow_down(Concurrent::TimerTask)
+      all_at_once { config.new_context.user_key("orm").build }
+      expect(Concurrent::TimerTask).to have_received(:new).once
+      config.close
+      sleep(0.05)
+      expect { sleep(0.3) }.not_to(change(opened, :size))
+    end
+
+    it "is one request with an interval of 0" do
+      config.use_polling_edge_service(0)
+      slow_down(FeatureHub::Sdk::PollingEdgeService)
+      all_at_once { config.new_context.user_key("orm").build }
+      expect(opened.size).to eq(1)
+    end
+  end
+
+  describe "once the config is closed" do
+    { "streaming" => :use_streaming_edge_service, "polling" => :use_polling_edge_service,
+      "passive polling" => :use_passive_polling_edge_service }.each do |name, use|
+      it "does not come back when #{name}" do
+        with_env("FEATUREHUB_CONNECT_INTERVAL" => "5s") { config.public_send(use) }
+        context = config.new_context.user_key("orm").build
+        wait_until { context.string("shop") == "ling" }
+        service = config.get_or_create_edge_service
+        config.close
+
+        context.user_key("kwong").build
+        config.init
+        config.force_new_edge_service
+        service.poll
+        sleep(0.1)
+        expect(context.string("shop")).to eq("ling")
+        expect(opened.size).to eq(1)
+      end
+    end
+
+    it "is not asked for another context's features" do
+      server_config = FeatureHub::Sdk::FeatureHubConfig.new(edge.url, ["omuco/isaan/ling"])
+      server_config.use_polling_edge_service(30)
+      context = server_config.new_context.user_key("orm").build
+      server_config.close
+      context.user_key("ling").build
+      expect(context.string("shop")).to eq("ling")
+      expect(opened.size).to eq(1)
+    end
+
+    it "does not use an application's own edge service" do
+      own = instance_double(FeatureHub::Sdk::EdgeService, poll: nil, close: nil)
+      config.edge_service_provider(->(*) { own })
+      context = config.new_context.build
+      config.close
+      context.build
+      expect(own).to have_received(:poll).once
+    end
+
+    context "when it was waiting to retry" do
+      let(:stream) { ->(_) { [503, {}, ""] } }
+
+      it "does not retry" do
+        with_env("FEATUREHUB_SSE_INITIAL_RETRY_DELAY" => "300ms") { config.init }
+        wait_until { opened.size == 1 }
+        sleep(0.05)
+        config.close
+        wait_until { Thread.list.none? { |thread| thread.name == "LD/SSEClient" } }
+        sleep(0.4)
+        expect(opened.size).to eq(1)
+      end
+    end
+
+    context "when it was still connecting" do
+      let(:stream) do
+        lambda do |request|
+          sleep(0.2)
+          request.stream(": hello\n\n")
+        end
+      end
+
+      it "is dropped" do
+        config.init
+        wait_until { opened.size == 1 }
+        config.close
+        wait_until { dropped.size == 1 }
+      end
+    end
+  end
+
+  it "is closed at once while silent, from a listener too" do
+    took = Queue.new
+    listener = FeatureHub::Sdk::RawUpdateFeatureListener.new
+    allow(listener).to receive(:process_updates) do
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      config.close
+      took << (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+    end
+    config.register_raw_update_listener(listener)
+    config.init
+    expect(took.pop(timeout: 3)).to be < 1
+    wait_until { dropped.size == 1 && Thread.list.none? { |thread| thread.name == "LD/SSEClient" } }
+  end
+
+  it "is the new one, for a context made before a fork" do
+    context = config.new_context.build
+    wait_until { config.repository.ready? }
+    config.force_new_edge_service.poll
+    context.build
+    wait_until { opened.size == 2 && dropped.size == 1 }
+    sleep(0.1)
+    expect([opened.size, dropped.size]).to eq([2, 1])
+  end
+
+  it "is told of a context made before a fork, though it has not changed" do
+    sent = Queue.new
+    server = FakeEdge.new do |request|
+      sent << request.headers["x-featurehub"]
+      [200, {}, "[]"]
+    end
+    server_config = FeatureHub::Sdk::FeatureHubConfig.new(server.url, ["omuco/isaan/ling"])
+    server_config.use_polling_edge_service(30)
+    context = server_config.new_context.user_key("orm").build
+    server_config.force_new_edge_service.poll
+    2.times { context.build }
+    expect(Array.new(sent.size) { sent.pop }).to eq(["userkey=orm", nil, "userkey=orm"])
+  ensure
+    server_config.close
+    server.close
+  end
+
+  ["", "/", "//"].each do |slashes|
+    it "is to /features if the URL ends with #{slashes.inspect}" do
+      slashed = FeatureHub::Sdk::FeatureHubConfig.new("#{edge.url}/kwong#{slashes}", [key])
+      slashed.init
+      expect(opened.pop(timeout: 3)).to eq("/kwong/features/#{key}")
+      slashed.feature_updater.update("shop", value: "orm")
+      expect(opened.pop(timeout: 3)).to eq("/kwong/features/#{key}/shop")
+      slashed.force_new_edge_service
+      slashed.use_polling_edge_service(30)
+      slashed.force_new_edge_service.poll
+      expect(opened.pop(timeout: 3)).to start_with("/kwong/features?apiKey=")
+      slashed.close
+    end
+  end
+end

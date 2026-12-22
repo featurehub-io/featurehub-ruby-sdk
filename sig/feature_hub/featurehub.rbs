@@ -339,19 +339,19 @@ module FeatureHub
 
       def refresh_if_stale: -> void
 
-      def self.refresh: (untyped edge) -> void
+      def self.refresh: (untyped edge, ?untyped logger) -> void
     end
 
     class ServerEvalFeatureContext < ClientContext
-      @edge: EdgeService
+      @edge: (EdgeService | ^() -> EdgeService?)?
 
-      def initialize: (InternalFeatureRepository repository, EdgeService? edge, ?untyped logger) -> void
+      def initialize: (InternalFeatureRepository repository, (EdgeService | ^() -> EdgeService?)? edge, ?untyped logger) -> void
     end
 
     class ClientEvalFeatureContext < ClientContext
-      @edge: EdgeService
+      @edge: (EdgeService | ^() -> EdgeService?)?
 
-      def initialize: (InternalFeatureRepository repository, EdgeService? edge, ?untyped logger) -> void
+      def initialize: (InternalFeatureRepository repository, (EdgeService | ^() -> EdgeService?)? edge, ?untyped logger) -> void
     end
 
     class FeatureHubConfig
