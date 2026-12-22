@@ -58,6 +58,12 @@ ETag again.
 - fix: a feature that did not say whether it was locked was treated as missing. A feature without a version or type is
 skipped, rather than raising an error.
 
+Environment variable overrides:
+
+- fix: `EnvironmentInterceptor` always gave a string, so `enabled?` was false for a feature overridden with `true`. It now
+gives the feature's type: `true` or `false` for a boolean, and a number for a number. A value that is not a number no
+longer overrides a number.
+
 Local YAML files:
 
 - fix: a date in the file, such as `2026-01-31`, made all of it be ignored. It is now a string.

@@ -227,6 +227,8 @@ FEATUREHUB_SUBMIT_COLOR_BUTTON=green
 config.repository.register_interceptor(FeatureHub::Sdk::EnvironmentInterceptor.new)
 ```
 
+The value is converted to the feature's type. For a boolean, `true` (in any case) is true and anything else is false. A value that is not a number does not override a number.
+
 ### Local YAML interceptor
 
 Override features from a YAML file. Useful during development or testing:
