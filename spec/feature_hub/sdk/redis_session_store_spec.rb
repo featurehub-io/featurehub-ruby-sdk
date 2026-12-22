@@ -5,6 +5,7 @@ require "json"
 require "logger"
 require "redis"
 require_relative "../../support/fake_redis_client"
+require_relative "../../support/read_only_store_examples"
 
 # Runs against an in-memory client. To run against a real Redis, whose database is flushed before each example:
 #   FEATUREHUB_TEST_REDIS=redis://localhost:6379/5 bundle exec rspec spec/feature_hub/sdk/redis_session_store_spec.rb
@@ -808,5 +809,17 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
       expect(repository.feature("tofu_key")).to be_exists
       expect(stored_versions).to eq("ling" => 1, "orm" => 1, "tofu" => 1)
     end
+  end
+
+  describe "in read-only mode" do
+    let(:empty_store) { client.flushdb }
+    let(:store_text) do
+      lambda do |text|
+        client.set(sha_key, "chago")
+        client.set(features_key, text)
+      end
+    end
+
+    it_behaves_like "a read-only store", %i[set del watch multi unwatch], :get
   end
 end

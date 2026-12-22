@@ -29,11 +29,41 @@ module FeatureHub
 
       attr_reader :edge_url, :api_keys, :client_evaluated, :logger
 
+      # A config with no connection to FeatureHub, whatever FEATUREHUB_EDGE_URL says: its features are only read from a
+      # RedisSessionStore or MemcacheSessionStore, which has to be created with it and never writes. Something else has
+      # to keep the store up to date: a process with a connection, and the same kind of store.
+      #
+      # @param api_key [String, nil] client-evaluated key, which names the environment and is not sent anywhere;
+      #   FEATUREHUB_CLIENT_API_KEY if nil
+      def self.read_only(api_key = nil, repository: nil, logger: nil)
+        api_key = ENV.fetch("FEATUREHUB_CLIENT_API_KEY", nil) if api_key.nil? || api_key.strip.empty?
+        if api_key.nil? || api_key.strip.empty?
+          raise ArgumentError, "read-only mode needs an API key, which names the environment"
+        end
+        raise ArgumentError, "read-only mode needs a client-evaluated API key" unless api_key.include?("*")
+
+        config = new(nil, [api_key.strip], repository, nil, logger)
+        config.send(:only_read, api_key.strip)
+        config
+      end
+
+      # Whether features are only read from a shared store: see FeatureHubConfig.read_only
+      def read_only?
+        @read_only
+      end
+
+      # Called by a shared store when it is created with a read-only config
+      def add_read_only_store(store)
+        @read_only_store = store
+      end
+
       def initialize(edge_url = nil, api_keys = nil, repository = nil, edge_provider = nil, logger = nil) # rubocop:disable Metrics/ParameterLists
         @logger = logger
         @repository = repository || FeatureHub::Sdk::FeatureHubRepository.new(nil, @logger)
 
         @closed = false
+        @read_only = false
+        @read_only_store = nil
 
         resolved_url = resolve_edge_url(edge_url)
         resolved_keys = resolve_api_keys(api_keys)
@@ -89,6 +119,11 @@ module FeatureHub
       # rubocop:disable Naming/AccessorMethodName
       def get_or_create_edge_service
         return nil if @closed
+
+        if @read_only && @read_only_store.nil?
+          raise ArgumentError,
+                "read-only mode needs a RedisSessionStore or MemcacheSessionStore, created with this config"
+        end
 
         @edge_service = create_edge_service if @edge_service.nil?
 
@@ -158,7 +193,16 @@ module FeatureHub
 
       private
 
+      def only_read(api_key)
+        @read_only = true
+        @edge_url = nil
+        @api_keys = [api_key]
+        @client_evaluated = true
+      end
+
       def create_edge_service
+        return create_null_provider(@repository, @api_keys, @edge_url, @logger) if @read_only
+
         @edge_service_provider.call(@repository, @api_keys, @edge_url, @logger)
       end
 

@@ -14,8 +14,14 @@ module FeatureHub
         @prefix = opts[:prefix] || "featurehub"
         @backoff_timeout = opts[:backoff_timeout] || 500
         @retry_update_count = opts[:retry_update_count] || 10
-        @refresh_timeout = opts[:refresh_timeout] || 300
+        @given_refresh_timeout = opts[:refresh_timeout]
+        @refresh_timeout = @given_refresh_timeout || 300
         @logger = opts[:logger]
+      end
+
+      # In read-only mode this is how long a change takes to arrive, so the default is shorter
+      def read_only_refresh_timeout
+        @given_refresh_timeout || 5
       end
     end
 

@@ -12,6 +12,10 @@ class FakeRedisClient
     @values[key]
   end
 
+  def mget(*keys)
+    @values.values_at(*keys)
+  end
+
   def set(key, value)
     @changes[key] += 1
     @values[key] = value

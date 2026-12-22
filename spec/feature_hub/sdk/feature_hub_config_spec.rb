@@ -220,4 +220,49 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
     config.new_context
     config.edge_service_provider(->(_x, _y, _z, _l) { edge2 })
   end
+
+  # feature-store.yaml conformance: read-only-refuses
+  describe ".read_only" do
+    after { ENV.delete("FEATUREHUB_CLIENT_API_KEY") }
+
+    it "takes the key from FEATUREHUB_CLIENT_API_KEY if it is not given one" do
+      ENV["FEATUREHUB_CLIENT_API_KEY"] = "omuco/isaan/ling*orm"
+      config = described_class.read_only
+      aggregate_failures do
+        expect(config).to be_read_only
+        expect(config.environment_id).to eq("isaan")
+        expect(config.client_evaluated).to be(true)
+      end
+    end
+
+    it "ignores the rest of the environment" do
+      vars = { "FEATUREHUB_EDGE_URL" => "http://kwong.example", "FEATUREHUB_CLIENT_API_KEY" => "omuco/isaan/ling*orm",
+               "FEATUREHUB_SERVER_API_KEY" => "omuco/isaan/chago" }
+      ENV.update(vars)
+      expect(described_class.read_only.api_keys).to eq(["omuco/isaan/ling*orm"])
+    ensure
+      vars.each_key { |name| ENV.delete(name) }
+    end
+
+    it "needs an API key" do
+      expect { described_class.read_only }.to raise_error(ArgumentError, /needs an API key/)
+      expect { described_class.read_only(" ") }.to raise_error(ArgumentError, /needs an API key/)
+    end
+
+    it "refuses a server-evaluated key" do
+      expect { described_class.read_only("omuco/isaan/ling") }.to raise_error(ArgumentError, /client-evaluated/)
+    end
+
+    it "needs a shared store" do
+      config = described_class.read_only("omuco/isaan/ling*orm")
+      expect { config.init }.to raise_error(ArgumentError, /needs a RedisSessionStore or MemcacheSessionStore/)
+      expect { config.new_context }.to raise_error(ArgumentError, /needs a RedisSessionStore or MemcacheSessionStore/)
+    end
+
+    it "is not chosen by leaving out the host" do
+      config = described_class.new(nil, ["omuco/isaan/ling*orm"])
+      expect(config).not_to be_read_only
+      expect(config.api_keys).to eq([])
+    end
+  end
 end

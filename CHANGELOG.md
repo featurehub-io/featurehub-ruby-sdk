@@ -1,3 +1,9 @@
+## [Unreleased]
+
+- read-only mode: `FeatureHubConfig.read_only(api_key)` gets features only from a `RedisSessionStore` or
+`MemcacheSessionStore`. It makes no connection to FeatureHub, never writes to the store, and reads it every 5 seconds
+unless `refresh_timeout` is given. Another process has to keep the store up to date.
+
 ## [2.2.1] - 2026-12-22
 
 - fix: a server-evaluated context with more than one attribute was sent to Edge as a single attribute. The

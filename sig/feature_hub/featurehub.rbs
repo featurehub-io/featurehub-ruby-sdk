@@ -162,6 +162,7 @@ module FeatureHub
       attr_reader backoff_timeout: Integer
       attr_reader retry_update_count: Integer
       attr_reader refresh_timeout: Integer
+      def read_only_refresh_timeout: () -> Numeric
       attr_reader logger: untyped
       attr_reader db: Integer
 
@@ -179,6 +180,7 @@ module FeatureHub
       attr_reader backoff_timeout: Integer
       attr_reader retry_update_count: Integer
       attr_reader refresh_timeout: Integer
+      def read_only_refresh_timeout: () -> Numeric
       attr_reader logger: untyped
 
       def initialize: (?Hash[Symbol, untyped]? opts) -> void
@@ -342,6 +344,12 @@ module FeatureHub
       attr_reader client_evaluated: bool
 
       def initialize: (edge_url: String, api_keys: Array[String], repository: InternalFeatureRepository) -> void
+
+      def self.read_only: (?String? api_key, ?repository: InternalFeatureRepository?, ?logger: untyped) -> FeatureHubConfig
+
+      def read_only?: -> bool
+
+      def add_read_only_store: (SharedSessionStore store) -> void
 
       def repository: (repository: InternalFeatureRepository?) -> InternalFeatureRepository
 

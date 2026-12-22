@@ -14,9 +14,15 @@ module FeatureHub
         @prefix = opts[:prefix] || "featurehub"
         @backoff_timeout = opts[:backoff_timeout] || 500
         @retry_update_count = opts[:retry_update_count] || 10
-        @refresh_timeout = opts[:refresh_timeout] || 300
+        @given_refresh_timeout = opts[:refresh_timeout]
+        @refresh_timeout = @given_refresh_timeout || 300
         @logger = opts[:logger]
         @db = opts[:db] || 0
+      end
+
+      # In read-only mode this is how long a change takes to arrive, so the default is shorter
+      def read_only_refresh_timeout
+        @given_refresh_timeout || 5
       end
     end
 
@@ -57,8 +63,10 @@ module FeatureHub
         sha = @client.get(sha_key)
         return if sha.nil? || sha == @last_sha
 
-        features = parse(@client.get(base_key))
-        [features, sha] if features
+        # together, so that they belong together
+        sha, json = @client.mget(sha_key, base_key)
+        features = parse(json)
+        [features, sha] if sha && features
       end
 
       # The block form of watch keeps other threads' commands off the connection until the transaction ends, and a

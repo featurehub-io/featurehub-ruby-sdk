@@ -14,6 +14,9 @@ module FeatureHub
     # It only attaches with a client-evaluated API key: server-evaluated features belong to one context, so they
     # must not be shared.
     #
+    # With a config from FeatureHubConfig.read_only it only reads, and never writes what the repository is given. As
+    # nothing else supplies features, it then raises an ArgumentError if it cannot attach.
+    #
     # A subclass has a SOURCE and a CLIENT_GEM, and implements open_client, read_changes and exchange.
     class SharedSessionStore < RawUpdateFeatureListener
       # Attaches to the config's repository, loading any stored features before it returns. If it cannot attach it
@@ -42,11 +45,18 @@ module FeatureHub
         # Whether the repository has had a full set, from FeatureHub or this store
         @full_set = false
         @mutex = Mutex.new
+        # Held in read-only mode from reading features until the repository has them
+        @delivery = Monitor.new
         @closing = Concurrent::Event.new
         @connected = false
+        @read_only = config.read_only?
 
+        refresh_timeout = @read_only ? options.read_only_refresh_timeout : options.refresh_timeout
         reason = refusal(config)
+        reason ||= "refresh_timeout must be more than 0" if @read_only && !refresh_timeout.positive?
         if reason
+          raise ArgumentError, "#{name} store not attached: #{reason}" if @read_only
+
           @logger&.error("[featurehubsdk] #{name} store not attached: #{reason}")
           return
         end
@@ -55,10 +65,16 @@ module FeatureHub
         @client = @owns_client ? open_client(connection_or_client, options) : connection_or_client
         @connected = true
 
-        # before reading, so as not to miss an update that arrives meanwhile
-        config.register_raw_update_listener(self)
-        load_features
-        start_timer(options.refresh_timeout)
+        if @read_only
+          config.add_read_only_store(self)
+          config.register_raw_update_listener(self)
+          check_for_updates
+        else
+          # before reading, so as not to miss an update that arrives meanwhile
+          config.register_raw_update_listener(self)
+          load_features
+        end
+        start_timer(refresh_timeout)
         @logger&.debug("[featurehubsdk] started #{name} store")
       end
 
@@ -68,6 +84,8 @@ module FeatureHub
       end
 
       def process_updates(features, source)
+        return restore_after(source) if @read_only
+
         follow(source) do
           write_full_set(features)
         end
@@ -162,6 +180,8 @@ module FeatureHub
 
       # Loads the stored features if they are not the ones this process last saw. If none are stored, changes nothing.
       def check_for_updates
+        return read_stored if @read_only
+
         attempt = 0
         while attempt < @retry_update_count
           return if attempt.positive? && @closing.wait(@backoff_timeout / 1000.0)
@@ -174,6 +194,29 @@ module FeatureHub
         Concurrent::ScheduledTask.execute(@backoff_timeout / 1000.0) { check_for_updates } unless @full_set
       rescue StandardError => e
         @logger&.error("[featurehubsdk] unable to read features from #{name}: #{e.message}")
+      end
+
+      # A refresh in read-only mode. With no other source of features, there is nothing newer that these could replace.
+      def read_stored
+        @delivery.synchronize do
+          features, sha = @mutex.synchronize { read_changes if connected? }
+          next if features.nil?
+
+          @logger&.debug("[featurehubsdk] loading #{features.size} feature(s) from #{name}")
+          @repository.notify("features", features, self.class::SOURCE)
+          @last_sha = sha
+          @last_features = features
+        end
+      end
+
+      # A YAML store's features replace all of the repository's, and the application may create one after this store.
+      # These are given back at once, as a refresh would skip them until they next change.
+      def restore_after(source)
+        return unless FeatureHubRepository::YAML_SOURCES.include?(source)
+
+        @delivery.synchronize do
+          @repository.notify("features", @last_features, self.class::SOURCE) if @last_features && connected?
+        end
       end
 
       # The first read. If FeatureHub's features arrived first, the stored ones may be older, so they do not replace
@@ -252,7 +295,7 @@ module FeatureHub
 
       # Runs one operation at a time, for updates from FeatureHub: not this store's own, nor another's
       def follow(source)
-        return if FeatureHubRepository::STORE_SOURCES.include?(source)
+        return if @read_only || FeatureHubRepository::STORE_SOURCES.include?(source)
 
         @mutex.synchronize { yield if connected? }
       end

@@ -385,6 +385,28 @@ The features are one item, `{prefix}_{environment_id}_features`: an uncompressed
 - Memcache limits an item to 1 MB by default. If your features are larger, the store logs an error and does not write them. To raise the limit, set both memcached's `-I` option and Dalli's `value_max_bytes`.
 - In a web server that forks, create the store in the post-fork hook: a refresh timer started before the fork does not run in the workers.
 
+## Read-only mode
+
+A process can get its features from Redis or Memcache alone, with no connection to FeatureHub. This suits processes that are short-lived or one of many, that cannot reach FeatureHub, or whose store credentials only allow reading:
+
+```ruby
+config = FeatureHub::Sdk::FeatureHubConfig.read_only("default/environment-id/key*secret")
+store = FeatureHub::Sdk::RedisSessionStore.new("redis://localhost:6379", config, { refresh_timeout: 10 })
+config.init
+
+config.new_context.user_key("user-123").build.feature("MY_FLAG").boolean
+```
+
+**Something else has to keep the store up to date:** at least one process that connects to FeatureHub and has the same kind of store, without read-only mode, for the same environment, with the same `prefix` and the same Redis or Memcache.
+
+- The API key has to be client-evaluated. It names the environment, and is not sent anywhere. If you leave it out, `FEATUREHUB_CLIENT_API_KEY` is used. `FEATUREHUB_EDGE_URL` and the polling settings are ignored.
+- The store is read when it is created, and then every `refresh_timeout` seconds: 5 by default in this mode, not 300.
+- The store is never written to. Redis credentials need only `GET` and `MGET`, and what your client needs to connect.
+- `config.repository.ready?` is false until features have been read. If there are none yet, or the store is out of reach, it keeps looking. Once ready, it keeps the features it has if the store fails or is emptied.
+- With a `LocalYamlStore` as well, the features from Redis or Memcache replace those from the file once they have been read. To override them locally, use `LocalYamlValueInterceptor`.
+- As there is no other source of features, a mistake raises an `ArgumentError` rather than being logged: no API key, a server-evaluated key, no store, or a `refresh_timeout` that is not more than 0.
+- In a web server that forks, create the config and the store in the post-fork hook.
+
 ## Custom raw update listeners
 
 `RawUpdateFeatureListener` is a base class you can subclass to observe every raw feature update that flows through the repository, regardless of source. Register an instance with the repository (or config) and override only the callbacks you need:

@@ -5,6 +5,7 @@ require "logger"
 require "socket"
 require "dalli"
 require_relative "../../support/fake_memcache_client"
+require_relative "../../support/read_only_store_examples"
 
 # Runs against an in-memory client. To run against a real memcached, which is flushed before each example:
 #   FEATUREHUB_TEST_MEMCACHE=localhost:11211 bundle exec rspec spec/feature_hub/sdk/memcache_session_store_spec.rb
@@ -861,5 +862,12 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       expect(repository.feature("tofu_key")).to be_exists
       expect(stored_versions).to eq("ling" => 1, "orm" => 1, "tofu" => 1)
     end
+  end
+
+  describe "in read-only mode" do
+    let(:empty_store) { client.flush }
+    let(:store_text) { ->(text) { client.set(item_key, text, 0, raw: true) } }
+
+    it_behaves_like "a read-only store", %i[set add set_cas delete cas], :get_cas
   end
 end
