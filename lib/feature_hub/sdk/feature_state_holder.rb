@@ -117,7 +117,7 @@ module FeatureHub
 
       def _set_feature_state(feature_state)
         @internal_feature_state = feature_state || {}
-        found_strategies = feature_state["strategies"] || []
+        found_strategies = @internal_feature_state["strategies"] || []
         @encoded_strategies = found_strategies.map { |s| FeatureHub::Sdk::Impl::RolloutStrategy.new(s) }
       end
 

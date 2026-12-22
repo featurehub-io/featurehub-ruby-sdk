@@ -13,6 +13,7 @@ module FeatureHub
         @strategy_matcher = apply_features || FeatureHub::Sdk::Impl::ApplyFeature.new
         @interceptors = []
         @raw_listeners = []
+        @raw_listener_mutex = Mutex.new
         @features = {}
         @ready = false
         @logger = logger
@@ -127,7 +128,20 @@ module FeatureHub
         return if @raw_listeners.empty?
 
         listeners = @raw_listeners.dup
-        Concurrent::Future.execute { listeners.each(&block) }
+        Concurrent::Future.execute(executor: raw_listener_executor) { listeners.each(&block) }
+      end
+
+      # Delivers updates one at a time, in the order they arrived: a listener given a deletion before the full set
+      # that preceded it would bring the feature back. Replaced after a fork, as the parent's may have been part way
+      # through an update that the child will never finish.
+      def raw_listener_executor
+        @raw_listener_mutex.synchronize do
+          if @raw_listener_pid != Process.pid
+            @raw_listener_pid = Process.pid
+            @raw_listener_executor = Concurrent::SerializedExecutionDelegator.new(Concurrent.global_io_executor)
+          end
+          @raw_listener_executor
+        end
       end
 
       def update_feature(feature_state)

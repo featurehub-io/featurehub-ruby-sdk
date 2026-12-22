@@ -342,40 +342,41 @@ Redis keys used:
 
 ## Caching feature state in Memcache
 
-`MemcacheSessionStore` persists feature values from a `FeatureHubRepository` to Memcache. On startup it reads any previously saved features from Memcache and replays them into the repository, then listens for live updates and writes newer versions back. A background timer periodically re-reads a SHA key so that updates published by other processes are picked up automatically.
+`MemcacheSessionStore` shares one copy of an environment's features between processes in Memcache. When it is created it loads any stored features into the repository, so they are available before FeatureHub answers. It then follows live updates and writes the changes back, including features that have been removed. A background timer picks up what other processes have written.
 
-> **Warning:** Do not use `MemcacheSessionStore` with server-evaluated features. Each server-evaluated context resolves to different values; sharing a single Memcache key across processes will cause them to overwrite each other's state.
+It needs a client-evaluated API key. Server-evaluated features belong to one context, so they must not be shared: with a server-evaluated key, or no API key, the store logs an error and does not attach, and the SDK carries on without it. `store.connected?` tells you whether it attached.
 
-Multi-process writes are safe: the store uses SHA256-based change detection and Dalli's compare-and-set (`cas`) to prevent races between concurrent writers.
+Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
 
 ```ruby
-# Requires the 'dalli' gem: gem 'dalli', '~> 5'
+# Requires the 'dalli' gem, version 4 or 5: gem 'dalli', '~> 5'
 store = FeatureHub::Sdk::MemcacheSessionStore.new(
   "localhost:11211",
-  config,
+  config,                         # FeatureHubConfig, NOT config.repository
   {
     prefix:             "myapp",  # Key prefix (default: "featurehub")
-    refresh_timeout:    300,      # Seconds between periodic SHA checks (default: 300)
-    backoff_timeout:    500,      # Milliseconds to wait between CAS retries (default: 500)
-    retry_update_count: 10,       # Maximum CAS retry attempts per write (default: 10)
-    logger:             my_logger # Optional logger (default: SDK default logger)
+    refresh_timeout:    300,      # Seconds between checks for other processes' writes (default: 300)
+    backoff_timeout:    500,      # Milliseconds to wait before retrying a write (default: 500)
+    retry_update_count: 10,       # Maximum attempts per write (default: 10)
+    logger:             my_logger # Optional logger
   }
 )
 
-# Shut down cleanly
+# Shut down cleanly (config.close does this too)
 store.close
 ```
 
-You can also pass an existing `Dalli::Client` instead of a connection string:
+You can also pass an existing `Dalli::Client` instead of a connection string. The store does not close a client it was given:
 
 ```ruby
 dalli = Dalli::Client.new("localhost:11211", serializer: JSON)
 store = FeatureHub::Sdk::MemcacheSessionStore.new(dalli, config)
 ```
 
-Memcache keys used:
-- `{prefix}_{environment_id}` — JSON-encoded array of all feature states
-- `{prefix}_{environment_id}_sha` — SHA256 fingerprint used for cross-process change detection
+The features are one item, `{prefix}_{environment_id}_features`: an uncompressed JSON array of all feature states that never expires. Every write is a compare-and-set of the whole item, so concurrent writers merge their changes rather than overwrite each other's, and an evicted item is written again in full by the next change.
+
+- Memcache limits an item to 1 MB by default. If your features are larger, the store logs an error and does not write them. To raise the limit, set both memcached's `-I` option and Dalli's `value_max_bytes`.
+- In a web server that forks, create the store in the post-fork hook: a refresh timer started before the fork does not run in the workers.
 
 ## Custom raw update listeners
 

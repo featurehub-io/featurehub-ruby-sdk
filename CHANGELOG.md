@@ -1,4 +1,4 @@
-## [Unreleased]
+## [2.2.1] - 2026-12-22
 
 - fix: a server-evaluated context with more than one attribute was sent to Edge as a single attribute. The
 `x-featurehub` header joined attributes with `&`, but Edge splits it on `,`, so `userkey=fred&country=nz` was
@@ -8,6 +8,18 @@ value of a multi-valued attribute was sent, too.
 SDK sends the same values for the same context: keys and values are encoded as JavaScript's `encodeURIComponent`
 does (a space is `%20`, no longer `+`), attributes are sorted, and an empty context sends `contextSha=0` and no
 header.
+- fix: `MemcacheSessionStore` never saved live updates, as it did not register itself with the repository. It now
+does, so remove any `register_raw_update_listener` call you made for it.
+- fix: `MemcacheSessionStore` could overwrite another process's features after losing a race to write, leave its two
+items disagreeing, and store a partial set of features after an eviction. It now keeps the features in one item,
+`{prefix}_{environment_id}_features`, written only by compare-and-set. The previous two items are no longer used, and
+can be deleted.
+- `MemcacheSessionStore` removes features that are no longer in FeatureHub, merges with other processes' writes
+when it retries, loads the stored features before its constructor returns, and has `connected?`. It logs an error and
+does not attach with a server-evaluated API key, or without an API key.
+- fix: deleting a feature the repository held raised an error, so raw update listeners (and so the Redis and Memcache
+stores) were never told of it.
+- fix: raw update listeners are given updates one at a time, in the order they arrived.
 
 ## [2.1.1] - 2026-05-01
 

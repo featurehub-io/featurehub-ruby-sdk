@@ -5,9 +5,10 @@ require "digest"
 module FeatureHub
   module Sdk
     # Shared pure helpers for MemcacheSessionStore and RedisSessionStore.
-    # Both stores rely on SHA256-based change detection and a two-key layout:
+    # Both use the SHA256 of "id:version|..." for change detection. RedisSessionStore stores it, in a two-key layout:
     #   ${prefix}_${environment_id}      → JSON array of FeatureState objects
-    #   ${prefix}_${environment_id}_sha  → SHA256 of "id:version|..." for change detection
+    #   ${prefix}_${environment_id}_sha  → the SHA256
+    # MemcacheSessionStore has one key, ${prefix}_${environment_id}_features, and computes the SHA256 as it reads.
     module SessionStoreHelpers
       private
 

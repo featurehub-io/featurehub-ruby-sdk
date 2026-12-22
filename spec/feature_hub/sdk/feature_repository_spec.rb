@@ -133,6 +133,18 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       repo.notify("delete_feature", data)
     end
 
+    it "should no longer have a feature once it is deleted" do
+      data = { "key" => "tofu", "id" => "char-siu", "version" => 1, "type" => "STRING", "value" => "juad",
+               "l" => false }
+      repo.notify("feature", data)
+      repo.notify("delete_feature", data)
+      aggregate_failures do
+        expect(repo.feature("tofu")).not_to be_exists
+        expect(repo.value("tofu", "uni")).to eq("uni")
+        expect(repo.extract_feature_state).to eq([])
+      end
+    end
+
     it "should allow us to update an existing feature if the version changed" do
       fs = instance_double(FeatureHub::Sdk::FeatureStateHolder)
       data = JSON.parse('{"key": "blah", "version": 1}')
@@ -311,6 +323,21 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       expect(listener).not_to receive(:process_update)
       expect(listener).not_to receive(:delete_feature)
       repo.notify("failed", nil)
+    end
+
+    it "delivers updates one at a time, in order" do
+      allow(Concurrent::Future).to receive(:execute).and_call_original
+      received = Queue.new
+      # the earlier an update arrives, the longer it takes
+      allow(listener).to receive(:process_update) do |data, _|
+        sleep((5 - data["version"]) * 0.01)
+        received << data["version"]
+      end
+      versions = (1..5).to_a
+      versions.each do |v|
+        repo.notify("feature", { "key" => "tofu", "version" => v, "type" => "NUMBER", "value" => v }, "streaming")
+      end
+      expect(versions.map { received.pop(timeout: 5) }).to eq(versions)
     end
 
     it "calls close on all listeners when the repository is closed" do

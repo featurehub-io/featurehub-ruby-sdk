@@ -1,442 +1,478 @@
 # frozen_string_literal: true
 
 require "json"
-require "digest"
+require "logger"
+require "socket"
 require "dalli"
+require_relative "../../support/fake_memcache_client"
 
+# Runs against an in-memory client. To run against a real memcached, which is flushed before each example:
+#   FEATUREHUB_TEST_MEMCACHE=localhost:11211 bundle exec rspec spec/feature_hub/sdk/memcache_session_store_spec.rb
 RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
-  let(:repo) { instance_double(FeatureHub::Sdk::FeatureHubRepository) }
-  let(:config) { instance_double(FeatureHub::Sdk::FeatureHubConfig) }
-  let(:dalli) { instance_double(Dalli::Client) }
-  let(:timer) { instance_double(Concurrent::TimerTask) }
-  let(:env_id) { "test-env-123" }
-  let(:prefix) { "featurehub" }
-  let(:features_key) { "#{prefix}_#{env_id}" }
-  let(:sha_key) { "#{prefix}_#{env_id}_sha" }
+  real_server = ENV.fetch("FEATUREHUB_TEST_MEMCACHE", nil)
 
-  let(:feature) do
-    { "id" => "abc-123", "key" => "MY_FLAG", "version" => 1, "type" => "BOOLEAN", "value" => true }
-  end
+  let(:client) { real_server ? Dalli::Client.new(real_server, serializer: JSON) : FakeMemcacheClient.new }
+  let(:timer) { instance_double(Concurrent::TimerTask, execute: nil, shutdown: nil) }
+  let(:logger) { instance_double(Logger, debug: nil, info: nil, warn: nil, error: nil) }
+  let(:options) { { backoff_timeout: 1, retry_update_count: 3, logger: logger } }
+  let(:item_key) { "featurehub_isaan_features" }
+  let(:config) { new_config }
+  let(:store) { new_store }
+
+  let(:ling) { feature("ling", 1) }
+  let(:orm) { feature("orm", 1, "กรณ์นภัส เศรษฐรัตนพงศ์") }
+  let(:tofu) { feature("tofu", 1) }
 
   before do
-    allow(config).to receive(:repository).and_return(repo)
-    allow(config).to receive(:environment_id).and_return(env_id)
-    allow(Dalli::Client).to receive(:new).and_return(dalli)
+    client.flush
     allow(Concurrent::TimerTask).to receive(:new).and_return(timer)
-    allow(timer).to receive(:execute)
-    allow(timer).to receive(:shutdown)
-    # Run the background load synchronously so tests can assert on its effects.
+    # Deliver raw updates synchronously
     allow(Concurrent::Future).to receive(:execute) { |&block| block.call }
   end
 
-  def sha_of(features)
-    parts = features.map { |f| "#{f["id"]}:#{(f["version"] || 0).to_i}" }.join("|")
-    Digest::SHA256.hexdigest(parts)
+  after { client.close }
+
+  def feature(id, version, value = "kwong pastry")
+    { "id" => id, "key" => "#{id}_key", "version" => version, "type" => "STRING", "value" => value, "l" => false }
   end
 
-  def empty_memcache
-    allow(dalli).to receive(:get).with(sha_key).and_return(nil)
-    allow(dalli).to receive(:get).with(features_key).and_return(nil)
+  def new_config(api_key = "omuco/isaan/ling*orm")
+    FeatureHub::Sdk::FeatureHubConfig.new("http://localhost:8085", [api_key])
   end
 
-  def build(options = nil)
-    described_class.new("localhost:11211", config, options)
+  def new_store(for_config = config, opts = options)
+    described_class.new(client, for_config, opts)
   end
 
-  # ---------------------------------------------------------------------------
+  def seed(features, key = item_key)
+    client.set(key, features.to_json, 0, { raw: true, compress: false })
+  end
+
+  def stored
+    json = client.get(item_key)
+    json && JSON.parse(json.dup.force_encoding(Encoding::UTF_8))
+  end
+
+  def stored_versions
+    stored&.to_h { |f| [f["id"], f["version"]] }
+  end
+
+  # Runs the block just before this process's next write reaches memcache
+  def before_next_write(method)
+    done = false
+    allow(client).to receive(method).and_wrap_original do |original, *args|
+      unless done
+        done = true
+        yield
+      end
+      original.call(*args)
+    end
+  end
+
   describe FeatureHub::Sdk::MemcacheSessionStoreOptions do
-    subject(:opts) { described_class.new }
-
-    it { expect(opts.prefix).to eq("featurehub") }
-    it { expect(opts.backoff_timeout).to eq(500) }
-    it { expect(opts.retry_update_count).to eq(10) }
-    it { expect(opts.refresh_timeout).to eq(300) }
-    it { expect(opts.logger).to be_nil }
-
-    it "accepts all custom values" do
-      logger = instance_double(Logger)
-      custom = described_class.new(
-        prefix: "myapp",
-        backoff_timeout: 100,
-        retry_update_count: 3,
-        refresh_timeout: 60,
-        logger: logger
-      )
+    it "has defaults" do
+      opts = described_class.new
       aggregate_failures do
-        expect(custom.prefix).to eq("myapp")
-        expect(custom.backoff_timeout).to eq(100)
-        expect(custom.retry_update_count).to eq(3)
-        expect(custom.refresh_timeout).to eq(60)
-        expect(custom.logger).to eq(logger)
+        expect(opts.prefix).to eq("featurehub")
+        expect(opts.backoff_timeout).to eq(500)
+        expect(opts.retry_update_count).to eq(10)
+        expect(opts.refresh_timeout).to eq(300)
+        expect(opts.logger).to be_nil
+      end
+    end
+
+    it "accepts custom values" do
+      opts = described_class.new(prefix: "chago", backoff_timeout: 5, retry_update_count: 2, refresh_timeout: 60)
+      aggregate_failures do
+        expect(opts.prefix).to eq("chago")
+        expect(opts.backoff_timeout).to eq(5)
+        expect(opts.retry_update_count).to eq(2)
+        expect(opts.refresh_timeout).to eq(60)
       end
     end
   end
 
-  # ---------------------------------------------------------------------------
-  describe "initialization" do
-    context "when Dalli is available" do
-      it "creates a Dalli::Client from a connection string" do
-        empty_memcache
-        expect(Dalli::Client).to receive(:new).with("localhost:11211", { serializer: JSON }).and_return(dalli)
-        build
-      end
+  describe "attaching" do
+    it "creates a client from a connection string, and closes it" do
+      expect(Dalli::Client).to receive(:new).with("localhost:11211", serializer: JSON).and_return(client)
+      created = described_class.new("localhost:11211", config, options)
+      expect(client).to receive(:close).at_least(:once).and_call_original
+      created.close
+    end
 
-      it "uses an existing Dalli::Client directly without creating a new one" do
-        empty_memcache
-        expect(Dalli::Client).not_to receive(:new)
-        described_class.new(dalli, config)
-      end
+    it "accepts an options object" do
+      seed([ling], "fiona_isaan_features")
+      new_store(config, FeatureHub::Sdk::MemcacheSessionStoreOptions.new(prefix: "fiona"))
+      expect(config.repository.feature("ling_key").string).to eq("kwong pastry")
+    end
 
-      it "starts a timer using the configured refresh_timeout" do
-        empty_memcache
-        expect(Concurrent::TimerTask).to receive(:new).with(execution_interval: 60, run_now: false).and_return(timer)
-        expect(timer).to receive(:execute)
-        build({ refresh_timeout: 60 })
-      end
-
-      it "accepts a MemcacheSessionStoreOptions object directly" do
-        opts = FeatureHub::Sdk::MemcacheSessionStoreOptions.new(prefix: "myapp")
-        allow(dalli).to receive(:get).with("myapp_#{env_id}_sha").and_return(nil)
-        allow(dalli).to receive(:get).with("myapp_#{env_id}").and_return(nil)
-        expect { described_class.new("localhost:11211", config, opts) }.not_to raise_error
-      end
-
-      context "when memcache is empty" do
-        before { empty_memcache }
-
-        it "does not notify the repository" do
-          expect(repo).not_to receive(:notify)
-          build
-        end
-      end
-
-      context "when memcache has stored features" do
-        before do
-          allow(dalli).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-          allow(dalli).to receive(:get).with(features_key).and_return([feature].to_json)
-        end
-
-        it "notifies the repository with stored features and source memcache-store" do
-          expect(repo).to receive(:notify).with("features", [feature], "memcache-store")
-          build
-        end
-
-        it "logs a debug message with the feature count" do
-          logger = instance_double(Logger, debug: nil)
-          allow(repo).to receive(:notify)
-          expect(logger).to receive(:debug).with("[featurehubsdk] loading 1 feature(s) from memcache")
-          build({ logger: logger })
-        end
-
-        it "does not raise when no logger is configured" do
-          allow(repo).to receive(:notify)
-          expect { build }.not_to raise_error
-        end
-      end
-
-      context "when features JSON is corrupt" do
-        before do
-          allow(dalli).to receive(:get).with(sha_key).and_return(nil)
-          allow(dalli).to receive(:get).with(features_key).and_return("not-valid-json{{")
-        end
-
-        it "does not notify the repository" do
-          expect(repo).not_to receive(:notify)
-          build
-        end
+    it "loads the stored features before it returns" do
+      allow(Concurrent::Future).to receive(:execute)
+      seed([ling, orm])
+      new_store
+      aggregate_failures do
+        expect(config.repository).to be_ready
+        expect(config.repository.feature("orm_key").string).to eq("กรณ์นภัส เศรษฐรัตนพงศ์")
       end
     end
 
-    context "when Dalli is not available" do
-      before { allow_any_instance_of(described_class).to receive(:dalli_available?).and_return(false) }
+    it "is not ready when nothing is stored" do
+      new_store
+      expect(config.repository).not_to be_ready
+    end
 
-      it "does not create a Dalli::Client" do
-        expect(Dalli::Client).not_to receive(:new)
-        build
+    ["{not json", '{"ling":1}', "[1]", "null"].each do |bad|
+      it "treats #{bad} as nothing stored, and replaces it" do
+        client.set(item_key, bad, 0, { raw: true })
+        store
+        expect(config.repository).not_to be_ready
+        store.process_updates([ling], "streaming")
+        expect(stored).to eq([ling])
       end
+    end
 
-      it "does not notify the repository" do
-        expect(repo).not_to receive(:notify)
-        build
+    it "follows the repository's updates without being registered" do
+      new_store
+      config.repository.notify("features", [ling], "streaming")
+      config.repository.notify("feature", orm, "streaming")
+      config.repository.notify("delete_feature", ling, "streaming")
+      expect(stored).to eq([orm])
+    end
+
+    it "does not write its own features back" do
+      seed([ling])
+      expect(client).not_to receive(:set_cas)
+      expect(client).not_to receive(:add)
+      new_store
+    end
+
+    it "refuses a server-evaluated key" do
+      server_config = new_config("omuco/isaan/ling")
+      seed([ling])
+      refused = new_store(server_config)
+      server_config.repository.notify("features", [orm], "streaming")
+      aggregate_failures do
+        expect(refused).not_to be_connected
+        expect(logger).to have_received(:error).with(/server-evaluated/)
+        expect(server_config.repository.feature("ling_key")).not_to be_exists
+        expect(stored).to eq([ling])
       end
+    end
 
-      it "does not start a timer" do
-        expect(Concurrent::TimerTask).not_to receive(:new)
-        build
+    it "refuses a config without an API key" do
+      refused = new_store(FeatureHub::Sdk::FeatureHubConfig.new(nil, []))
+      expect(refused).not_to be_connected
+      expect(logger).to have_received(:error).with(/API key/)
+    end
+
+    it "refuses a prefix that makes an invalid memcache key" do
+      ["keep silent", "x" * 250, "หลิงหลิง"].each do |prefix|
+        expect(new_store(config, options.merge(prefix: prefix))).not_to be_connected
+      end
+    end
+
+    it "logs and carries on without dalli" do
+      allow_any_instance_of(described_class).to receive(:require).with("dalli").and_raise(LoadError)
+      expect(new_store).not_to be_connected
+      expect(logger).to have_received(:error).with(/dalli/)
+    end
+
+    it "survives memcache being down, and still follows updates" do
+      calls = 0
+      allow(client).to receive(:get_cas).and_wrap_original do |original, *args|
+        calls += 1
+        raise Dalli::RingError, "No server available" if calls == 1
+
+        original.call(*args)
+      end
+      store
+      store.process_updates([ling], "streaming")
+      expect(stored).to eq([ling])
+    end
+  end
+
+  describe "the stored format" do
+    it "is one item holding a JSON array, never expiring" do
+      store.process_updates([orm, ling], "streaming")
+      aggregate_failures do
+        expect(stored).to contain_exactly(ling, orm)
+        expect(client.get("featurehub_isaan_sha")).to be_nil
+        expect(client.writes).to eq([[item_key, 0, { raw: true, compress: false }]]) unless real_server
+      end
+    end
+
+    if real_server
+      it "is plain JSON bytes with flags 0, though large enough to compress, for a client with any defaults" do
+        marshal_client = Dalli::Client.new(real_server, silence_marshal_warning: true, expires_in: 1)
+        large = feature("juad", 1, "char-siu " * 2000)
+        described_class.new(marshal_client, config, options).process_updates([large], "streaming")
+
+        host, port = real_server.split(":")
+        socket = TCPSocket.new(host, port || 11_211)
+        socket.write("get #{item_key}\r\n")
+        _, _, flags, bytes = socket.gets.split
+        body = socket.read(bytes.to_i)
+        socket.close
+
+        expect(flags).to eq("0")
+        expect(JSON.parse(body)).to eq([large])
       end
     end
   end
 
-  # ---------------------------------------------------------------------------
-  describe "default options" do
-    before { empty_memcache }
-
-    it "defaults prefix to featurehub" do
-      expect(dalli).to receive(:get).with("featurehub_#{env_id}_sha").and_return(nil)
-      expect(dalli).to receive(:get).with("featurehub_#{env_id}").and_return(nil)
-      build
+  describe "a full set" do
+    it "removes the features this process last saw that it leaves out" do
+      store.process_updates([ling, orm], "streaming")
+      store.process_updates([ling], "streaming")
+      expect(stored).to eq([ling])
     end
 
-    it "defaults refresh_timeout to 300 seconds" do
-      expect(Concurrent::TimerTask).to receive(:new).with(execution_interval: 300, run_now: false).and_return(timer)
+    it "keeps a feature another process added" do
+      store.process_updates([ling], "streaming")
+      seed([ling, tofu])
+      store.process_updates([feature("ling", 2)], "streaming")
+      expect(stored_versions).to eq("ling" => 2, "tofu" => 1)
+    end
+
+    it "keeps the higher version of each feature" do
+      seed([feature("ling", 5), orm])
+      store.process_updates([ling, feature("orm", 2)], "streaming")
+      expect(stored_versions).to eq("ling" => 5, "orm" => 2)
+    end
+
+    it "writes nothing when nothing changes, whatever the order" do
+      seed([ling, orm])
+      expect(client).not_to receive(:set_cas)
+      store.process_updates([orm, ling], "polling")
+    end
+
+    it "stores an empty set" do
+      store.process_updates([ling], "streaming")
+      store.process_updates([], "streaming")
+      expect(stored).to eq([])
+    end
+  end
+
+  describe "a single feature" do
+    before { seed([ling, orm]) }
+
+    it "is added" do
+      store.process_update(tofu, "streaming")
+      expect(stored).to contain_exactly(ling, orm, tofu)
+    end
+
+    it "replaces an older version only" do
+      store.process_update(feature("ling", 3), "streaming")
+      store.process_update(feature("ling", 2), "streaming")
+      expect(stored_versions).to eq("ling" => 3, "orm" => 1)
+    end
+
+    it "is merged with what another process wrote since" do
+      store
+      seed([feature("ling", 2), orm])
+      store.process_update(tofu, "streaming")
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1, "tofu" => 1)
+    end
+  end
+
+  describe "a deletion" do
+    before { seed([ling, orm]) }
+
+    it "removes the feature though another process wrote since" do
+      store
+      seed([ling, orm, tofu])
+      store.delete_feature(ling, "streaming")
+      expect(stored).to contain_exactly(orm, tofu)
+    end
+
+    it "keeps a feature made again with the same key" do
+      again = feature("ling2", 1).merge("key" => "ling_key")
+      seed([again])
+      store.delete_feature(ling, "streaming")
+      expect(stored).to eq([again])
+    end
+
+    it "falls back to the key without an id" do
+      store.delete_feature({ "key" => "ling_key" }, "streaming")
+      expect(stored).to eq([orm])
+    end
+
+    it "writes nothing for an unknown feature" do
+      expect(client).not_to receive(:set_cas)
+      store.delete_feature(tofu, "streaming")
+    end
+  end
+
+  describe "a lost race" do
+    it "merges with the winner's features when the item changed" do
+      seed([ling])
+      store
+      before_next_write(:set_cas) { seed([feature("ling", 2), tofu]) }
+      store.process_update(orm, "streaming")
+      expect(stored_versions).to eq("ling" => 2, "tofu" => 1, "orm" => 1)
+    end
+
+    it "merges with the winner's features when both make the first write" do
+      store
+      before_next_write(:add) { seed([tofu]) }
+      store.process_updates([ling], "streaming")
+      expect(stored).to contain_exactly(ling, tofu)
+    end
+
+    it "writes again when the item is evicted before the write" do
+      seed([ling])
+      store
+      before_next_write(:set_cas) { client.delete(item_key) }
+      store.process_update(orm, "streaming")
+      expect(stored).to contain_exactly(ling, orm)
+    end
+
+    it "gives up after the last attempt" do
+      seed([ling])
+      store
+      allow(client).to receive(:set_cas).and_return(false)
+      store.process_update(orm, "streaming")
+      expect(client).to have_received(:set_cas).exactly(3).times
+      expect(logger).to have_received(:error).with(/after 3 attempts/)
+    end
+  end
+
+  describe "an evicted item" do
+    before { seed([ling, orm]) }
+
+    it "is written whole by the next single feature" do
+      store
+      client.delete(item_key)
+      store.process_update(feature("ling", 2), "streaming")
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1)
+    end
+
+    it "is written whole by the next deletion" do
+      store
+      client.delete(item_key)
+      store.delete_feature(ling, "streaming")
+      expect(stored).to eq([orm])
+    end
+
+    it "is written by the same full set" do
+      store
+      client.delete(item_key)
+      store.process_updates([ling, orm], "polling")
+      expect(stored).to contain_exactly(ling, orm)
+    end
+
+    it "is not written by a process that has never had a full set" do
+      client.delete(item_key)
+      store.process_update(ling, "streaming")
+      expect(stored).to be_nil
+    end
+
+    it "includes updates that could not be written while memcache was down" do
+      store
+      allow(client).to receive(:get_cas).and_raise(Dalli::RingError, "No server available")
+      store.process_update(feature("ling", 2), "streaming")
+      allow(client).to receive(:get_cas).and_call_original
+      client.flush
+      store.process_update(tofu, "streaming")
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1, "tofu" => 1)
+    end
+
+    it "changes nothing on refresh" do
+      store
+      client.delete(item_key)
+      expect(config.repository).not_to receive(:notify)
+      store.send(:check_for_updates)
+    end
+  end
+
+  describe "failures" do
+    it "retries an error" do
+      store
+      calls = 0
+      allow(client).to receive(:add).and_wrap_original do |original, *args|
+        calls += 1
+        raise Dalli::NetworkError, "kohn kaen is offline" if calls == 1
+
+        original.call(*args)
+      end
+      store.process_updates([ling], "streaming")
+      expect(stored).to eq([ling])
+    end
+
+    it "does not retry features too large for an item" do
+      store
+      allow(client).to receive(:add).and_raise(Dalli::ValueOverMaxSize, "too large")
+      expect { store.process_updates([ling], "streaming") }.not_to raise_error
+      expect(client).to have_received(:add).once
+      expect(logger).to have_received(:error).with(/too large/)
+    end
+  end
+
+  describe "refreshing" do
+    it "uses the refresh_timeout" do
+      expect(Concurrent::TimerTask).to receive(:new).with(execution_interval: 60, run_now: false).and_return(timer)
       expect(timer).to receive(:execute)
-      build
+      new_store(config, options.merge(refresh_timeout: 60))
+    end
+
+    it "loads what another process wrote, once" do
+      seed([ling])
+      store
+      seed([feature("ling", 2, "always wonder")])
+      expect(config.repository).to receive(:notify).once.and_call_original
+      2.times { store.send(:check_for_updates) }
+      expect(config.repository.feature("ling_key").string).to eq("always wonder")
+    end
+
+    it "judges a full set against the refreshed features" do
+      seed([ling])
+      store
+      seed([ling, tofu])
+      store.send(:check_for_updates)
+      store.process_updates([ling], "streaming")
+      expect(stored).to eq([ling])
+    end
+
+    it "survives an error" do
+      store
+      allow(client).to receive(:get_cas).and_raise(Dalli::RingError, "No server available")
+      expect { store.send(:check_for_updates) }.not_to raise_error
     end
   end
 
-  # ---------------------------------------------------------------------------
-  describe "custom prefix" do
-    it "uses the configured prefix for all memcache keys" do
-      allow(dalli).to receive(:get).with("myapp_#{env_id}_sha").and_return(sha_of([feature]))
-      allow(dalli).to receive(:get).with("myapp_#{env_id}").and_return([feature].to_json)
-      expect(repo).to receive(:notify).with("features", [feature], "memcache-store")
-      build({ prefix: "myapp" })
-    end
-  end
-
-  # ---------------------------------------------------------------------------
   describe "#close" do
-    before { empty_memcache }
-    let!(:store) { build }
-
-    it "shuts down the timer" do
-      expect(timer).to receive(:shutdown)
-      store.close
-    end
-
-    it "is safe to call twice" do
+    it "stops the timer once, and stops following updates" do
       expect(timer).to receive(:shutdown).once
+      expect(store).to be_connected
+      2.times { store.close }
+      config.repository.notify("features", [ling], "streaming")
+      store.send(:check_for_updates)
+      expect(store).not_to be_connected
+      expect(stored).to be_nil
+    end
+
+    it "leaves a client it was given open" do
+      expect(client).not_to receive(:close)
       store.close
-      store.close
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "timer (check_for_updates)" do
-    # Use before + let! so the store is built with nil stubs, then tests can override.
-    before { empty_memcache }
-    let!(:store) { build }
-
-    it "does nothing when the SHA is unchanged" do
-      allow(dalli).to receive(:get).with(sha_key).and_return(nil)
-      expect(repo).not_to receive(:notify)
-      store.send(:check_for_updates)
+      RSpec::Mocks.space.proxy_for(client).reset
     end
 
-    it "reloads and notifies the repository when the SHA has changed" do
-      allow(dalli).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      allow(dalli).to receive(:get).with(features_key).and_return([feature].to_json)
-      expect(repo).to receive(:notify).with("features", [feature], "memcache-store")
-      store.send(:check_for_updates)
+    it "is closed by the config" do
+      store
+      config.close
+      expect(store).not_to be_connected
     end
 
-    it "updates the internal SHA so a second tick with the same SHA is a no-op" do
-      allow(dalli).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      allow(dalli).to receive(:get).with(features_key).and_return([feature].to_json)
-      allow(repo).to receive(:notify)
-      store.send(:check_for_updates)
-
-      allow(dalli).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      expect(repo).not_to receive(:notify)
-      store.send(:check_for_updates)
-    end
-
-    it "logs when a change is detected" do
-      logger = instance_double(Logger, debug: nil)
-      local_store = build({ logger: logger })
-      allow(dalli).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      allow(dalli).to receive(:get).with(features_key).and_return([feature].to_json)
-      allow(repo).to receive(:notify)
-      expect(logger).to receive(:debug).with("[featurehubsdk] detected memcache change, reloading 1 feature(s)")
-      local_store.send(:check_for_updates)
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "#process_updates" do
-    before { empty_memcache }
-    let!(:store) { build({ retry_update_count: 1, backoff_timeout: 0 }) }
-
-    it "ignores updates from the memcache-store source" do
-      expect(dalli).not_to receive(:add)
-      expect(dalli).not_to receive(:cas)
-      store.process_updates([feature], "memcache-store")
-    end
-
-    it "does nothing when the incoming SHA already matches memcache" do
-      allow(dalli).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      expect(dalli).not_to receive(:set).with(features_key, anything)
-      expect(dalli).not_to receive(:add)
-      store.process_updates([feature], "streaming")
-    end
-
-    it "does nothing when no incoming features are newer than memcache" do
-      allow(dalli).to receive(:get).with(sha_key).and_return(nil)
-      allow(dalli).to receive(:get).with(features_key).and_return([feature].to_json)
-      expect(dalli).not_to receive(:add)
-      expect(dalli).not_to receive(:cas)
-      store.process_updates([feature], "streaming")
-    end
-
-    it "logs a warning after exhausting all retries" do
-      logger = instance_double(Logger, debug: nil, warn: nil)
-      local_store = build({ retry_update_count: 2, backoff_timeout: 0, logger: logger })
-      older = feature.merge("version" => 0)
-      allow(dalli).to receive(:get).with(sha_key).and_return(nil)
-      allow(dalli).to receive(:get).with(features_key).and_return([older].to_json)
-      allow(dalli).to receive(:add).and_return(false)
-      expect(logger).to receive(:warn).with("[featurehubsdk] failed to update memcache after 2 retries")
-      local_store.process_updates([feature], "streaming")
-    end
-
-    context "when incoming features are newer (first write — no existing SHA)" do
-      let(:older) { feature.merge("version" => 0) }
-
-      before do
-        allow(dalli).to receive(:get).with(features_key).and_return([older].to_json)
+    it "ends the wait before a retry" do
+      seed([ling])
+      slow = new_store(config, options.merge(backoff_timeout: 60_000))
+      allow(client).to receive(:set_cas) do
+        slow.instance_variable_get(:@closing).set
+        false
       end
-
-      it "writes the merged features to the features key" do
-        allow(dalli).to receive(:add).and_return(true)
-        expect(dalli).to receive(:set).with(features_key, [feature].to_json)
-        store.process_updates([feature], "streaming")
-      end
-
-      it "atomically claims the SHA key via add" do
-        expect(dalli).to receive(:add).with(sha_key, sha_of([feature])).and_return(true)
-        allow(dalli).to receive(:set)
-        store.process_updates([feature], "streaming")
-      end
-    end
-
-    context "when incoming features are newer (CAS path — SHA already exists)" do
-      let(:older) { feature.merge("version" => 0) }
-      let(:existing_sha) { sha_of([older]) }
-
-      # Use a distinct name to avoid shadowing the parent let! and its eager before hook.
-      # The let is lazy: stubs are set inside the block so the store is built with them in place.
-      let(:cas_store) do
-        allow(dalli).to receive(:get).with(sha_key).and_return(existing_sha)
-        allow(dalli).to receive(:get).with(features_key).and_return([older].to_json)
-        allow(repo).to receive(:notify)
-        build({ retry_update_count: 1, backoff_timeout: 0 })
-      end
-
-      it "uses CAS to update the SHA key" do
-        cas_store # force evaluation so @internal_sha = existing_sha before setting the expectation
-        expect(dalli).to receive(:cas).with(sha_key).and_yield(existing_sha).and_return(true)
-        allow(dalli).to receive(:set)
-        cas_store.process_updates([feature], "streaming")
-      end
-
-      it "stores the merged features when CAS succeeds" do
-        cas_store # force evaluation
-        allow(dalli).to receive(:cas).with(sha_key).and_yield(existing_sha).and_return(true)
-        expect(dalli).to receive(:set).with(features_key, [feature].to_json)
-        cas_store.process_updates([feature], "streaming")
-      end
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "#process_update" do
-    before { empty_memcache }
-    let!(:store) { build({ retry_update_count: 1, backoff_timeout: 0 }) }
-
-    it "ignores updates from the memcache-store source" do
-      expect(dalli).not_to receive(:add)
-      expect(dalli).not_to receive(:cas)
-      store.process_update(feature, "memcache-store")
-    end
-
-    it "stores a brand-new feature not present in memcache" do
-      allow(dalli).to receive(:get).with(features_key).and_return(nil)
-      expect(dalli).to receive(:add).with(sha_key, sha_of([feature])).and_return(true)
-      expect(dalli).to receive(:set).with(features_key, [feature].to_json)
-      store.process_update(feature, "streaming")
-    end
-
-    it "stores the feature when it has a newer version" do
-      older = feature.merge("version" => 0)
-      allow(dalli).to receive(:get).with(features_key).and_return([older].to_json)
-      expect(dalli).to receive(:add).with(sha_key, sha_of([feature])).and_return(true)
-      expect(dalli).to receive(:set).with(features_key, [feature].to_json)
-      store.process_update(feature, "streaming")
-    end
-
-    it "does not store the feature when the version is the same" do
-      allow(dalli).to receive(:get).with(features_key).and_return([feature].to_json)
-      expect(dalli).not_to receive(:add)
-      expect(dalli).not_to receive(:cas)
-      store.process_update(feature, "polling")
-    end
-
-    it "does not store the feature when the existing version is newer" do
-      newer = feature.merge("version" => 99)
-      allow(dalli).to receive(:get).with(features_key).and_return([newer].to_json)
-      expect(dalli).not_to receive(:add)
-      expect(dalli).not_to receive(:cas)
-      store.process_update(feature, "polling")
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "#delete_feature" do
-    before { empty_memcache }
-    let!(:store) { build({ retry_update_count: 1, backoff_timeout: 0 }) }
-
-    it "ignores deletes from the memcache-store source" do
-      expect(dalli).not_to receive(:add)
-      expect(dalli).not_to receive(:cas)
-      store.delete_feature(feature, "memcache-store")
-    end
-
-    it "ignores features without an id" do
-      expect(dalli).not_to receive(:add)
-      store.delete_feature({ "key" => "NO_ID" }, "streaming")
-    end
-
-    it "removes the feature and stores the updated list" do
-      allow(dalli).to receive(:get).with(features_key).and_return([feature].to_json)
-      expect(dalli).to receive(:add).with(sha_key, sha_of([])).and_return(true)
-      expect(dalli).to receive(:set).with(features_key, [].to_json)
-      store.delete_feature(feature, "streaming")
-    end
-
-    it "does nothing when the feature is not present in memcache" do
-      allow(dalli).to receive(:get).with(features_key).and_return([].to_json)
-      expect(dalli).not_to receive(:add)
-      expect(dalli).not_to receive(:cas)
-      store.delete_feature(feature, "streaming")
-    end
-
-    it "stops retrying without a warning once the feature is already gone on reload" do
-      logger = instance_double(Logger, debug: nil, warn: nil)
-      local_store = build({ retry_update_count: 3, backoff_timeout: 0, logger: logger })
-      allow(dalli).to receive(:get).with(features_key).and_return([feature].to_json, [].to_json)
-      allow(dalli).to receive(:get).with(sha_key).and_return("some-sha")
-      expect(logger).not_to receive(:warn)
-      local_store.delete_feature(feature, "streaming")
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "CAS retry: stops early when no longer newer" do
-    before { empty_memcache }
-
-    it "does not log a warning when memcache versions overtake the incoming update on reload" do
-      logger = instance_double(Logger, debug: nil, warn: nil)
-      local_store = build({ retry_update_count: 3, backoff_timeout: 0, logger: logger })
-      older = feature.merge("version" => 0)
-      newer = feature.merge("version" => 99)
-      # Pre-check returns a different SHA so we proceed; each retry sees a SHA mismatch.
-      allow(dalli).to receive(:get).with(sha_key).and_return("other-sha")
-      # First retry: feature v0 in memcache (ours at v1 is newer).
-      # Second retry: feature v99 in memcache (ours at v1 is no longer newer) → block returns nil.
-      allow(dalli).to receive(:get).with(features_key).and_return([older].to_json, [newer].to_json)
-      allow(dalli).to receive(:add).and_return(false)
-      expect(logger).not_to receive(:warn)
-      local_store.process_updates([feature], "streaming")
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      slow.process_update(orm, "streaming")
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 5
     end
   end
 end
