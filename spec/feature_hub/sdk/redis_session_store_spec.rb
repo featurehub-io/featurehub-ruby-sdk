@@ -1,475 +1,412 @@
 # frozen_string_literal: true
 
-require "json"
 require "digest"
+require "json"
+require "logger"
 require "redis"
+require_relative "../../support/fake_redis_client"
 
+# Runs against an in-memory client. To run against a real Redis, whose database is flushed before each example:
+#   FEATUREHUB_TEST_REDIS=redis://localhost:6379/5 bundle exec rspec spec/feature_hub/sdk/redis_session_store_spec.rb
 RSpec.describe FeatureHub::Sdk::RedisSessionStore do
-  let(:repo) { instance_double(FeatureHub::Sdk::FeatureHubRepository) }
-  let(:config) { instance_double(FeatureHub::Sdk::FeatureHubConfig) }
-  let(:redis) { instance_double(Redis) }
-  let(:timer) { instance_double(Concurrent::TimerTask) }
-  let(:env_id) { "test-env-123" }
-  let(:prefix) { "featurehub" }
-  let(:features_key) { "#{prefix}_#{env_id}" }
-  let(:sha_key) { "#{prefix}_#{env_id}_sha" }
+  real_server = ENV.fetch("FEATUREHUB_TEST_REDIS", nil)
 
-  let(:feature) do
-    { "id" => "abc-123", "key" => "MY_FLAG", "version" => 1, "type" => "BOOLEAN", "value" => true }
-  end
+  let(:client) { real_server ? Redis.new(url: real_server) : FakeRedisClient.new }
+  let(:timer) { instance_double(Concurrent::TimerTask, execute: nil, shutdown: nil) }
+  let(:logger) { instance_double(Logger, debug: nil, info: nil, warn: nil, error: nil) }
+  let(:options) { { backoff_timeout: 1, retry_update_count: 3, logger: logger } }
+  let(:features_key) { "featurehub_isaan" }
+  let(:sha_key) { "featurehub_isaan_sha" }
+  let(:config) { new_config }
+  let(:store) { new_store }
+
+  let(:ling) { feature("ling", 1) }
+  let(:orm) { feature("orm", 1, "กรณ์นภัส เศรษฐรัตนพงศ์") }
+  let(:tofu) { feature("tofu", 1) }
 
   before do
-    allow(config).to receive(:repository).and_return(repo)
-    allow(config).to receive(:environment_id).and_return(env_id)
-    allow(config).to receive(:register_raw_update_listener)
-    allow(Redis).to receive(:new).and_return(redis)
+    client.flushdb
     allow(Concurrent::TimerTask).to receive(:new).and_return(timer)
-    allow(timer).to receive(:execute)
-    allow(timer).to receive(:shutdown)
-    # Run the background load synchronously so tests can assert on its effects.
+    # Deliver raw updates synchronously
     allow(Concurrent::Future).to receive(:execute) { |&block| block.call }
   end
 
+  after { client.close }
+
+  def feature(id, version, value = "kwong pastry")
+    { "id" => id, "key" => "#{id}_key", "version" => version, "type" => "STRING", "value" => value, "l" => false }
+  end
+
+  def new_config(api_key = "omuco/isaan/ling*orm")
+    FeatureHub::Sdk::FeatureHubConfig.new("http://localhost:8085", [api_key])
+  end
+
+  def new_store(for_config = config, opts = options)
+    described_class.new(client, for_config, opts)
+  end
+
+  # As the protocol defines it: in id order
   def sha_of(features)
-    parts = features.map { |f| "#{f["id"]}:#{(f["version"] || 0).to_i}" }.join("|")
-    Digest::SHA256.hexdigest(parts)
+    Digest::SHA256.hexdigest(features.sort_by { |f| f["id"] }.map { |f| "#{f["id"]}:#{f["version"]}" }.join("|"))
   end
 
-  def empty_redis
-    allow(redis).to receive(:get).with(sha_key).and_return(nil)
-    allow(redis).to receive(:get).with(features_key).and_return(nil)
+  def seed(features, prefix = "featurehub")
+    client.set("#{prefix}_isaan", features.to_json)
+    client.set("#{prefix}_isaan_sha", sha_of(features))
   end
 
-  def build(options = nil)
-    described_class.new("redis://localhost:6379", config, options)
+  def stored
+    json = client.get(features_key)
+    json && JSON.parse(json)
   end
 
-  # ---------------------------------------------------------------------------
+  def stored_versions
+    stored&.to_h { |f| [f["id"], f["version"]] }
+  end
+
+  # Runs the block after this process's next write has read Redis, and before it commits
+  def before_next_commit
+    done = false
+    allow(client).to receive(:multi).and_wrap_original do |original, &transaction|
+      unless done
+        done = true
+        yield
+      end
+      original.call(&transaction)
+    end
+  end
+
   describe FeatureHub::Sdk::RedisSessionStoreOptions do
-    subject(:opts) { described_class.new }
-
-    it { expect(opts.prefix).to eq("featurehub") }
-    it { expect(opts.backoff_timeout).to eq(500) }
-    it { expect(opts.retry_update_count).to eq(10) }
-    it { expect(opts.refresh_timeout).to eq(300) }
-    it { expect(opts.logger).to be_nil }
-    it { expect(opts.db).to eq(0) }
-
-    it "accepts all custom values" do
-      logger = instance_double(Logger)
-      custom = described_class.new(
-        prefix: "myapp",
-        backoff_timeout: 100,
-        retry_update_count: 3,
-        refresh_timeout: 60,
-        logger: logger,
-        db: 2
-      )
+    it "has defaults" do
+      opts = described_class.new
       aggregate_failures do
-        expect(custom.prefix).to eq("myapp")
-        expect(custom.backoff_timeout).to eq(100)
-        expect(custom.retry_update_count).to eq(3)
-        expect(custom.refresh_timeout).to eq(60)
-        expect(custom.logger).to eq(logger)
-        expect(custom.db).to eq(2)
+        expect(opts.prefix).to eq("featurehub")
+        expect(opts.backoff_timeout).to eq(500)
+        expect(opts.retry_update_count).to eq(10)
+        expect(opts.refresh_timeout).to eq(300)
+        expect(opts.logger).to be_nil
+        expect(opts.db).to eq(0)
+      end
+    end
+
+    it "accepts custom values" do
+      opts = described_class.new(prefix: "chago", backoff_timeout: 5, retry_update_count: 2, refresh_timeout: 60, db: 3)
+      aggregate_failures do
+        expect(opts.prefix).to eq("chago")
+        expect(opts.backoff_timeout).to eq(5)
+        expect(opts.retry_update_count).to eq(2)
+        expect(opts.refresh_timeout).to eq(60)
+        expect(opts.db).to eq(3)
       end
     end
   end
 
-  # ---------------------------------------------------------------------------
-  describe "initialization" do
-    context "when Redis is available" do
-      it "creates a Redis client from a connection string with default db" do
-        empty_redis
-        expect(Redis).to receive(:new).with(url: "redis://localhost:6379", db: 0).and_return(redis)
-        build
-      end
+  describe "attaching" do
+    it "creates a client from a connection string, and closes it" do
+      expect(Redis).to receive(:new).with(url: "redis://localhost:6379", db: 2).and_return(client)
+      created = described_class.new("redis://localhost:6379", config, options.merge(db: 2))
+      expect(client).to receive(:close).at_least(:once).and_call_original
+      created.close
+    end
 
-      it "uses the configured db index" do
-        empty_redis
-        expect(Redis).to receive(:new).with(url: "redis://localhost:6379", db: 3).and_return(redis)
-        build({ db: 3 })
-      end
+    it "accepts an options object" do
+      seed([ling], "fiona")
+      new_store(config, FeatureHub::Sdk::RedisSessionStoreOptions.new(prefix: "fiona"))
+      expect(config.repository.feature("ling_key").string).to eq("kwong pastry")
+    end
 
-      it "uses an existing Redis client directly without creating a new one" do
-        empty_redis
-        expect(Redis).not_to receive(:new)
-        described_class.new(redis, config)
-      end
-
-      it "starts a timer using the configured refresh_timeout" do
-        empty_redis
-        expect(Concurrent::TimerTask).to receive(:new).with(execution_interval: 60, run_now: false).and_return(timer)
-        expect(timer).to receive(:execute)
-        build({ refresh_timeout: 60 })
-      end
-
-      it "accepts a RedisSessionStoreOptions object directly" do
-        opts = FeatureHub::Sdk::RedisSessionStoreOptions.new(prefix: "myapp")
-        allow(redis).to receive(:get).with("myapp_#{env_id}_sha").and_return(nil)
-        allow(redis).to receive(:get).with("myapp_#{env_id}").and_return(nil)
-        expect { described_class.new("redis://localhost:6379", config, opts) }.not_to raise_error
-      end
-
-      it "registers itself as a raw update listener with the config" do
-        empty_redis
-        expect(config).to receive(:register_raw_update_listener).with(instance_of(described_class))
-        build
-      end
-
-      context "when Redis is empty" do
-        before { empty_redis }
-
-        it "does not notify the repository" do
-          expect(repo).not_to receive(:notify)
-          build
-        end
-      end
-
-      context "when Redis has stored features" do
-        before do
-          allow(redis).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-          allow(redis).to receive(:get).with(features_key).and_return([feature].to_json)
-        end
-
-        it "notifies the repository with stored features and source redis-store" do
-          expect(repo).to receive(:notify).with("features", [feature], "redis-store")
-          build
-        end
-
-        it "logs a debug message with the feature count" do
-          logger = instance_double(Logger, debug: nil)
-          allow(repo).to receive(:notify)
-          expect(logger).to receive(:debug).with("[featurehubsdk] loading 1 feature(s) from redis")
-          build({ logger: logger })
-        end
-
-        it "does not raise when no logger is configured" do
-          allow(repo).to receive(:notify)
-          expect { build }.not_to raise_error
-        end
-      end
-
-      context "when features JSON is corrupt" do
-        before do
-          allow(redis).to receive(:get).with(sha_key).and_return(nil)
-          allow(redis).to receive(:get).with(features_key).and_return("not-valid-json{{")
-        end
-
-        it "does not notify the repository" do
-          expect(repo).not_to receive(:notify)
-          build
-        end
+    it "loads the stored features before it returns" do
+      allow(Concurrent::Future).to receive(:execute)
+      seed([ling, orm])
+      new_store
+      aggregate_failures do
+        expect(config.repository).to be_ready
+        expect(config.repository.feature("orm_key").string).to eq("กรณ์นภัส เศรษฐรัตนพงศ์")
       end
     end
 
-    context "when Redis is not available" do
-      before { allow_any_instance_of(described_class).to receive(:redis_available?).and_return(false) }
+    it "is not ready when nothing is stored" do
+      new_store
+      expect(config.repository).not_to be_ready
+    end
 
-      it "does not create a Redis client" do
-        expect(Redis).not_to receive(:new)
-        build
-      end
+    it "ignores unreadable features, and replaces them" do
+      client.set(features_key, "{not json")
+      client.set(sha_key, sha_of([ling]))
+      store
+      expect(config.repository).not_to be_ready
+      store.process_updates([ling], "streaming")
+      expect(stored).to eq([ling])
+    end
 
-      it "does not notify the repository" do
-        expect(repo).not_to receive(:notify)
-        build
-      end
+    it "follows the repository's updates" do
+      new_store
+      config.repository.notify("features", [ling], "streaming")
+      config.repository.notify("feature", orm, "streaming")
+      config.repository.notify("delete_feature", ling, "streaming")
+      expect(stored).to eq([orm])
+    end
 
-      it "does not start a timer" do
-        expect(Concurrent::TimerTask).not_to receive(:new)
-        build
+    it "does not write its own features back" do
+      seed([ling])
+      expect(client).not_to receive(:multi)
+      new_store
+    end
+
+    it "refuses a server-evaluated key" do
+      server_config = new_config("omuco/isaan/ling")
+      seed([ling])
+      refused = new_store(server_config)
+      server_config.repository.notify("features", [orm], "streaming")
+      aggregate_failures do
+        expect(refused).not_to be_connected
+        expect(logger).to have_received(:error).with(/server-evaluated/)
+        expect(server_config.repository.feature("ling_key")).not_to be_exists
+        expect(stored).to eq([ling])
       end
+    end
+
+    it "refuses a config without an API key" do
+      refused = new_store(FeatureHub::Sdk::FeatureHubConfig.new(nil, []))
+      expect(refused).not_to be_connected
+      expect(logger).to have_received(:error).with(/API key/)
+    end
+
+    it "logs and carries on without the redis gem" do
+      allow_any_instance_of(described_class).to receive(:require).with("redis").and_raise(LoadError)
+      expect(new_store).not_to be_connected
+      expect(logger).to have_received(:error).with(/redis gem/)
+    end
+
+    it "survives Redis being down, and still follows updates" do
+      calls = 0
+      allow(client).to receive(:get).and_wrap_original do |original, *args|
+        calls += 1
+        raise Redis::CannotConnectError, "kohn kaen is offline" if calls == 1
+
+        original.call(*args)
+      end
+      store
+      store.process_updates([ling], "streaming")
+      expect(stored).to eq([ling])
     end
   end
 
-  # ---------------------------------------------------------------------------
-  describe "default options" do
-    before { empty_redis }
-
-    it "defaults prefix to featurehub" do
-      expect(redis).to receive(:get).with("featurehub_#{env_id}_sha").and_return(nil)
-      expect(redis).to receive(:get).with("featurehub_#{env_id}").and_return(nil)
-      build
+  describe "the stored format" do
+    it "is the features and their SHA in id order" do
+      store.process_updates([orm, ling], "streaming")
+      aggregate_failures do
+        expect(stored).to contain_exactly(ling, orm)
+        expect(client.get(sha_key)).to eq(sha_of([ling, orm]))
+      end
     end
 
-    it "defaults refresh_timeout to 300 seconds" do
-      expect(Concurrent::TimerTask).to receive(:new).with(execution_interval: 300, run_now: false).and_return(timer)
+    it "matches the protocol's SHA test vector" do
+      store.process_updates([feature("f2", 1), feature("f1", 2)], "streaming")
+      expect(client.get(sha_key)).to eq("90efe21f27585227b23a9782d8aabd8b5139cda839df1a0b8b60fe4c6673c9fd")
+    end
+  end
+
+  describe "a full set" do
+    it "removes the features this process last saw that it leaves out" do
+      store.process_updates([ling, orm], "streaming")
+      store.process_updates([ling], "streaming")
+      expect(stored).to eq([ling])
+    end
+
+    it "keeps a feature another process added" do
+      store.process_updates([ling], "streaming")
+      seed([ling, tofu])
+      store.process_updates([feature("ling", 2)], "streaming")
+      expect(stored_versions).to eq("ling" => 2, "tofu" => 1)
+    end
+
+    it "keeps the higher version of each feature" do
+      seed([feature("ling", 5), orm])
+      store.process_updates([ling, feature("orm", 2)], "streaming")
+      expect(stored_versions).to eq("ling" => 5, "orm" => 2)
+    end
+
+    it "writes nothing when nothing changes, whatever the order" do
+      seed([ling, orm])
+      expect(client).not_to receive(:multi)
+      store.process_updates([orm, ling], "polling")
+    end
+
+    it "stores an empty set" do
+      store.process_updates([ling], "streaming")
+      store.process_updates([], "streaming")
+      expect(stored).to eq([])
+    end
+  end
+
+  describe "a single feature" do
+    before { seed([ling, orm]) }
+
+    it "is added" do
+      store.process_update(tofu, "streaming")
+      expect(stored).to contain_exactly(ling, orm, tofu)
+    end
+
+    it "replaces an older version only" do
+      store.process_update(feature("ling", 3), "streaming")
+      store.process_update(feature("ling", 2), "streaming")
+      expect(stored_versions).to eq("ling" => 3, "orm" => 1)
+    end
+
+    it "is merged with what another process wrote since" do
+      store
+      seed([feature("ling", 2), orm])
+      store.process_update(tofu, "streaming")
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1, "tofu" => 1)
+    end
+  end
+
+  describe "a deletion" do
+    before { seed([ling, orm]) }
+
+    it "removes the feature though another process wrote since" do
+      store
+      seed([ling, orm, tofu])
+      store.delete_feature(ling, "streaming")
+      expect(stored).to contain_exactly(orm, tofu)
+    end
+
+    it "keeps a feature made again with the same key" do
+      again = feature("ling2", 1).merge("key" => "ling_key")
+      seed([again])
+      store.delete_feature(ling, "streaming")
+      expect(stored).to eq([again])
+    end
+
+    it "falls back to the key without an id" do
+      store.delete_feature({ "key" => "ling_key" }, "streaming")
+      expect(stored).to eq([orm])
+    end
+
+    it "writes nothing for an unknown feature" do
+      expect(client).not_to receive(:multi)
+      store.delete_feature(tofu, "streaming")
+    end
+  end
+
+  describe "a lost race" do
+    it "merges with the winner's features" do
+      seed([ling])
+      store
+      before_next_commit { seed([feature("ling", 2), tofu]) }
+      store.process_update(orm, "streaming")
+      expect(stored_versions).to eq("ling" => 2, "tofu" => 1, "orm" => 1)
+    end
+
+    it "merges with the winner's features when both make the first write" do
+      store
+      before_next_commit { seed([tofu]) }
+      store.process_updates([ling], "streaming")
+      expect(stored).to contain_exactly(ling, tofu)
+    end
+
+    it "gives up after the last attempt" do
+      seed([ling])
+      store
+      allow(client).to receive(:multi).and_return(nil)
+      store.process_update(orm, "streaming")
+      expect(client).to have_received(:multi).exactly(3).times
+      expect(logger).to have_received(:error).with(/failed to update redis after 3 attempts/)
+    end
+  end
+
+  describe "an emptied Redis" do
+    before { seed([ling, orm]) }
+
+    it "is given every feature by the next single feature" do
+      store
+      client.flushdb
+      store.process_update(feature("ling", 2), "streaming")
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1)
+    end
+
+    it "is given every feature by the same full set, though the SHA survived" do
+      store
+      client.del(features_key)
+      store.process_updates([ling, orm], "polling")
+      expect(stored).to contain_exactly(ling, orm)
+    end
+
+    it "changes nothing on refresh" do
+      store
+      client.flushdb
+      expect(config.repository).not_to receive(:notify)
+      store.send(:check_for_updates)
+    end
+  end
+
+  it "retries an error" do
+    store
+    calls = 0
+    allow(client).to receive(:multi).and_wrap_original do |original, &transaction|
+      calls += 1
+      raise Redis::ConnectionError, "Connection lost" if calls == 1
+
+      original.call(&transaction)
+    end
+    store.process_updates([ling], "streaming")
+    expect(stored).to eq([ling])
+  end
+
+  describe "refreshing" do
+    it "uses the refresh_timeout" do
+      expect(Concurrent::TimerTask).to receive(:new).with(execution_interval: 60, run_now: false).and_return(timer)
       expect(timer).to receive(:execute)
-      build
+      new_store(config, options.merge(refresh_timeout: 60))
+    end
+
+    it "loads what another process wrote, once" do
+      seed([ling])
+      store
+      seed([feature("ling", 2, "always wonder")])
+      expect(config.repository).to receive(:notify).once.and_call_original
+      2.times { store.send(:check_for_updates) }
+      expect(config.repository.feature("ling_key").string).to eq("always wonder")
+    end
+
+    it "judges a full set against the refreshed features" do
+      seed([ling])
+      store
+      seed([ling, tofu])
+      store.send(:check_for_updates)
+      store.process_updates([ling], "streaming")
+      expect(stored).to eq([ling])
+    end
+
+    it "survives an error" do
+      store
+      allow(client).to receive(:get).and_raise(Redis::CannotConnectError, "offline")
+      expect { store.send(:check_for_updates) }.not_to raise_error
     end
   end
 
-  # ---------------------------------------------------------------------------
-  describe "custom prefix" do
-    it "uses the configured prefix for all Redis keys" do
-      allow(redis).to receive(:get).with("myapp_#{env_id}_sha").and_return(sha_of([feature]))
-      allow(redis).to receive(:get).with("myapp_#{env_id}").and_return([feature].to_json)
-      expect(repo).to receive(:notify).with("features", [feature], "redis-store")
-      build({ prefix: "myapp" })
-    end
-  end
-
-  # ---------------------------------------------------------------------------
   describe "#close" do
-    before { empty_redis }
-    let!(:store) { build }
-
-    it "shuts down the timer" do
-      expect(timer).to receive(:shutdown)
-      store.close
-    end
-
-    it "is safe to call twice" do
+    it "stops the timer once, and stops following updates" do
       expect(timer).to receive(:shutdown).once
+      expect(store).to be_connected
+      2.times { store.close }
+      config.repository.notify("features", [ling], "streaming")
+      store.send(:check_for_updates)
+      expect(store).not_to be_connected
+      expect(stored).to be_nil
+    end
+
+    it "leaves a client it was given open" do
+      expect(client).not_to receive(:close)
       store.close
-      store.close
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "timer (check_for_updates)" do
-    before { empty_redis }
-    let!(:store) { build }
-
-    it "does nothing when the SHA is unchanged" do
-      allow(redis).to receive(:get).with(sha_key).and_return(nil)
-      expect(repo).not_to receive(:notify)
-      store.send(:check_for_updates)
+      RSpec::Mocks.space.proxy_for(client).reset
     end
 
-    it "reloads and notifies the repository when the SHA has changed" do
-      allow(redis).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      allow(redis).to receive(:get).with(features_key).and_return([feature].to_json)
-      expect(repo).to receive(:notify).with("features", [feature], "redis-store")
-      store.send(:check_for_updates)
-    end
-
-    it "updates the internal SHA so a second tick with the same SHA is a no-op" do
-      allow(redis).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      allow(redis).to receive(:get).with(features_key).and_return([feature].to_json)
-      allow(repo).to receive(:notify)
-      store.send(:check_for_updates)
-
-      allow(redis).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      expect(repo).not_to receive(:notify)
-      store.send(:check_for_updates)
-    end
-
-    it "logs when a change is detected" do
-      logger = instance_double(Logger, debug: nil)
-      local_store = build({ logger: logger })
-      allow(redis).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      allow(redis).to receive(:get).with(features_key).and_return([feature].to_json)
-      allow(repo).to receive(:notify)
-      expect(logger).to receive(:debug).with("[featurehubsdk] detected redis change, reloading 1 feature(s)")
-      local_store.send(:check_for_updates)
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "#process_updates" do
-    before { empty_redis }
-    let!(:store) { build({ retry_update_count: 1, backoff_timeout: 0 }) }
-
-    it "ignores updates from the redis-store source" do
-      expect(redis).not_to receive(:watch)
-      expect(redis).not_to receive(:multi)
-      store.process_updates([feature], "redis-store")
-    end
-
-    it "does nothing when the incoming SHA already matches Redis" do
-      allow(redis).to receive(:get).with(sha_key).and_return(sha_of([feature]))
-      expect(redis).not_to receive(:watch)
-      store.process_updates([feature], "streaming")
-    end
-
-    it "does nothing when no incoming features are newer than Redis" do
-      allow(redis).to receive(:get).with(sha_key).and_return(nil)
-      allow(redis).to receive(:get).with(features_key).and_return([feature].to_json)
-      expect(redis).not_to receive(:watch)
-      store.process_updates([feature], "streaming")
-    end
-
-    it "logs a warning after exhausting all retries" do
-      logger = instance_double(Logger, debug: nil, warn: nil)
-      local_store = build({ retry_update_count: 2, backoff_timeout: 0, logger: logger })
-      older = feature.merge("version" => 0)
-      allow(redis).to receive(:get).with(sha_key).and_return(nil)
-      allow(redis).to receive(:get).with(features_key).and_return([older].to_json)
-      allow(redis).to receive(:watch)
-      allow(redis).to receive(:multi).and_return(nil) # WATCH fires every time
-      allow(redis).to receive(:unwatch)
-      expect(logger).to receive(:warn).with("[featurehubsdk] failed to update redis after 2 retries")
-      local_store.process_updates([feature], "streaming")
-    end
-
-    context "when incoming features are newer (first write — no existing SHA)" do
-      let(:older) { feature.merge("version" => 0) }
-      let(:tx) { double("redis_tx") }
-
-      before do
-        allow(redis).to receive(:get).with(sha_key).and_return(nil)
-        allow(redis).to receive(:get).with(features_key).and_return([older].to_json)
-        allow(redis).to receive(:watch)
-        allow(tx).to receive(:set)
-        allow(redis).to receive(:multi).and_yield(tx).and_return(%w[OK OK])
-      end
-
-      it "atomically writes the merged features and new SHA via MULTI/EXEC" do
-        expect(tx).to receive(:set).with(features_key, [feature].to_json)
-        expect(tx).to receive(:set).with(sha_key, sha_of([feature]))
-        store.process_updates([feature], "streaming")
-      end
-
-      it "issues WATCH on the sha key before attempting the transaction" do
-        expect(redis).to receive(:watch).with(sha_key)
-        store.process_updates([feature], "streaming")
-      end
-    end
-
-    context "when incoming features are newer (WATCH detected concurrent change)" do
-      let(:older) { feature.merge("version" => 0) }
-      let(:existing_sha) { sha_of([older]) }
-      let(:tx) { double("redis_tx") }
-
-      # Build a store whose @internal_sha is already set to existing_sha.
-      let(:watch_store) do
-        allow(redis).to receive(:get).with(sha_key).and_return(existing_sha)
-        allow(redis).to receive(:get).with(features_key).and_return([older].to_json)
-        allow(repo).to receive(:notify)
-        build({ retry_update_count: 1, backoff_timeout: 0 })
-      end
-
-      it "uses WATCH + MULTI to update both keys atomically" do
-        watch_store # force evaluation so @internal_sha = existing_sha
-
-        allow(redis).to receive(:get).with(sha_key).and_return(existing_sha)
-        allow(redis).to receive(:get).with(features_key).and_return([older].to_json)
-        allow(redis).to receive(:watch)
-        allow(tx).to receive(:set)
-        expect(redis).to receive(:multi).and_yield(tx).and_return(%w[OK OK])
-        watch_store.process_updates([feature], "streaming")
-      end
-
-      it "aborts gracefully when MULTI/EXEC returns nil (concurrent write)" do
-        watch_store # force evaluation
-
-        allow(redis).to receive(:get).with(sha_key).and_return(existing_sha)
-        allow(redis).to receive(:get).with(features_key).and_return([older].to_json)
-        allow(redis).to receive(:watch)
-        # EXEC returns nil — a concurrent writer committed between our WATCH and EXEC
-        allow(redis).to receive(:multi).and_return(nil)
-        expect { watch_store.process_updates([feature], "streaming") }.not_to raise_error
-      end
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "#process_update" do
-    before { empty_redis }
-    let!(:store) { build({ retry_update_count: 1, backoff_timeout: 0 }) }
-    let(:tx) { double("redis_tx") }
-
-    it "ignores updates from the redis-store source" do
-      expect(redis).not_to receive(:watch)
-      store.process_update(feature, "redis-store")
-    end
-
-    it "stores a brand-new feature not present in Redis" do
-      allow(redis).to receive(:get).with(features_key).and_return(nil)
-      allow(redis).to receive(:get).with(sha_key).and_return(nil)
-      allow(redis).to receive(:watch)
-      allow(tx).to receive(:set)
-      expect(redis).to receive(:multi).and_yield(tx).and_return(%w[OK OK])
-      store.process_update(feature, "streaming")
-    end
-
-    it "stores the feature when it has a newer version" do
-      older = feature.merge("version" => 0)
-      allow(redis).to receive(:get).with(features_key).and_return([older].to_json)
-      allow(redis).to receive(:get).with(sha_key).and_return(nil)
-      allow(redis).to receive(:watch)
-      allow(tx).to receive(:set)
-      expect(redis).to receive(:multi).and_yield(tx).and_return(%w[OK OK])
-      store.process_update(feature, "streaming")
-    end
-
-    it "does not store the feature when the version is the same" do
-      allow(redis).to receive(:get).with(features_key).and_return([feature].to_json)
-      expect(redis).not_to receive(:watch)
-      store.process_update(feature, "polling")
-    end
-
-    it "does not store the feature when the existing version is newer" do
-      newer = feature.merge("version" => 99)
-      allow(redis).to receive(:get).with(features_key).and_return([newer].to_json)
-      expect(redis).not_to receive(:watch)
-      store.process_update(feature, "polling")
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "#delete_feature" do
-    before { empty_redis }
-    let!(:store) { build({ retry_update_count: 1, backoff_timeout: 0 }) }
-    let(:tx) { double("redis_tx") }
-
-    it "ignores deletes from the redis-store source" do
-      expect(redis).not_to receive(:watch)
-      store.delete_feature(feature, "redis-store")
-    end
-
-    it "ignores features without an id" do
-      expect(redis).not_to receive(:watch)
-      store.delete_feature({ "key" => "NO_ID" }, "streaming")
-    end
-
-    it "removes the feature and stores the updated list atomically" do
-      allow(redis).to receive(:get).with(features_key).and_return([feature].to_json)
-      allow(redis).to receive(:get).with(sha_key).and_return(nil)
-      allow(redis).to receive(:watch)
-      allow(tx).to receive(:set)
-      expect(redis).to receive(:multi).and_yield(tx).and_return(%w[OK OK])
-      expect(tx).to receive(:set).with(features_key, [].to_json)
-      store.delete_feature(feature, "streaming")
-    end
-
-    it "does nothing when the feature is not present in Redis" do
-      allow(redis).to receive(:get).with(features_key).and_return([].to_json)
-      expect(redis).not_to receive(:watch)
-      store.delete_feature(feature, "streaming")
-    end
-
-    it "stops retrying without a warning once the feature is already gone on reload" do
-      logger = instance_double(Logger, debug: nil, warn: nil)
-      local_store = build({ retry_update_count: 3, backoff_timeout: 0, logger: logger })
-      # First read: feature present; second read (on retry): feature already gone
-      allow(redis).to receive(:get).with(features_key).and_return([feature].to_json, [].to_json)
-      allow(redis).to receive(:get).with(sha_key).and_return("some-sha")
-      expect(logger).not_to receive(:warn)
-      local_store.delete_feature(feature, "streaming")
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  describe "WATCH retry: stops early when no longer newer" do
-    before { empty_redis }
-
-    it "does not log a warning when Redis versions overtake the incoming update on reload" do
-      logger = instance_double(Logger, debug: nil, warn: nil)
-      local_store = build({ retry_update_count: 3, backoff_timeout: 0, logger: logger })
-      older = feature.merge("version" => 0)
-      newer = feature.merge("version" => 99)
-      # Pre-check returns a different SHA so we proceed; each retry sees a SHA mismatch.
-      allow(redis).to receive(:get).with(sha_key).and_return("other-sha")
-      # First retry: feature v0 in Redis (ours at v1 is newer).
-      # Second retry: feature v99 in Redis (ours at v1 is no longer newer) → block returns nil.
-      allow(redis).to receive(:get).with(features_key).and_return([older].to_json, [newer].to_json)
-      allow(redis).to receive(:watch)
-      allow(redis).to receive(:multi).and_return(nil)
-      expect(logger).not_to receive(:warn)
-      local_store.process_updates([feature], "streaming")
+    it "is closed by the config" do
+      store
+      config.close
+      expect(store).not_to be_connected
     end
   end
 end

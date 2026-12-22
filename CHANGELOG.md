@@ -17,6 +17,12 @@ can be deleted.
 - `MemcacheSessionStore` removes features that are no longer in FeatureHub, merges with other processes' writes
 when it retries, loads the stored features before its constructor returns, and has `connected?`. It logs an error and
 does not attach with a server-evaluated API key, or without an API key.
+- fix: `RedisSessionStore` kept features that had been removed from FeatureHub, and dropped its own updates once another
+process had written, until its next refresh. It now removes them, and merges with the other process's features.
+- `RedisSessionStore` now has the same behaviour as `MemcacheSessionStore` above: it loads the stored features before its
+constructor returns, writes every feature back if Redis has been emptied, has `connected?`, and does not attach with a
+server-evaluated API key, or without an API key. Its SHA is of the features in id order, as in the other SDKs. The keys
+and format have not changed. The README no longer suggests a Redis Cluster client, which is not supported.
 - fix: deleting a feature the repository held raised an error, so raw update listeners (and so the Redis and Memcache
 stores) were never told of it.
 - fix: raw update listeners are given updates one at a time, in the order they arrived.

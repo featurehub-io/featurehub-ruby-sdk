@@ -295,34 +295,32 @@ The file path defaults to `featurehub-overrides.yaml` or the `FEATUREHUB_LOCAL_Y
 
 ## Caching feature state in Redis
 
-`RedisSessionStore` persists feature values from a `FeatureHubRepository` to Redis. On startup it replays cached features into the repository, then listens for live updates and writes newer versions back. A background timer periodically re-reads a SHA key so that updates published by other processes are picked up automatically.
+`RedisSessionStore` shares one copy of an environment's features between processes in Redis. When it is created it loads any stored features into the repository, so they are available before FeatureHub answers. It then follows live updates and writes the changes back, including features that have been removed. A background timer picks up what other processes have written.
 
-> **Warning:** Do not use `RedisSessionStore` with server-evaluated features. Each server-evaluated context resolves to different values; sharing a single Redis key across processes will cause them to overwrite each other's state.
+It needs a client-evaluated API key. Server-evaluated features belong to one context, so they must not be shared: with a server-evaluated key, or no API key, the store logs an error and does not attach, and the SDK carries on without it. `store.connected?` tells you whether it attached.
 
-Multi-process writes are safe: the store uses SHA256-based change detection and Redis `WATCH`/`MULTI`/`EXEC` to atomically update both keys and prevent races between concurrent writers.
-
-Pass a `FeatureHubConfig` as the second argument — the store reads `repository` and `environment_id` from it and registers itself as a raw update listener automatically.
+Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
 
 ```ruby
 # Requires the 'redis' gem: gem 'redis', '~> 5'
 store = FeatureHub::Sdk::RedisSessionStore.new(
   "redis://localhost:6379",
-  config,                       # FeatureHubConfig — NOT config.repository
+  config,                         # FeatureHubConfig, NOT config.repository
   {
-    prefix:             "myapp", # Redis key prefix (default: "featurehub")
-    db:                 0,       # Redis DB index (default: 0)
-    refresh_timeout:    300,     # Seconds between periodic SHA checks (default: 300)
-    backoff_timeout:    500,     # Milliseconds to wait between WATCH retries (default: 500)
-    retry_update_count: 10,      # Maximum WATCH retry attempts per write (default: 10)
+    prefix:             "myapp",  # Redis key prefix (default: "featurehub")
+    db:                 0,        # Redis DB index (default: 0)
+    refresh_timeout:    300,      # Seconds between checks for other processes' writes (default: 300)
+    backoff_timeout:    500,      # Milliseconds to wait before retrying a write (default: 500)
+    retry_update_count: 10,       # Maximum attempts per write (default: 10)
     logger:             my_logger # Optional logger
   }
 )
 
-# Shut down cleanly
+# Shut down cleanly (config.close does this too)
 store.close
 ```
 
-You can also pass an existing Redis client instead of a connection string (e.g. a RedisCluster client or a pre-configured `Redis` instance):
+You can also pass an existing `Redis` client instead of a connection string. The store does not close a client it was given:
 
 ```ruby
 redis = Redis.new(url: "redis://localhost:6379", db: 1)
@@ -336,9 +334,12 @@ opts = FeatureHub::Sdk::RedisSessionStoreOptions.new(prefix: "myapp", db: 2)
 store = FeatureHub::Sdk::RedisSessionStore.new("redis://localhost:6379", config, opts)
 ```
 
-Redis keys used:
+Redis keys used, always written together in a `WATCH`/`MULTI`/`EXEC` transaction, so concurrent writers merge their changes rather than overwrite each other's:
 - `{prefix}_{environment_id}` — JSON-encoded array of all feature states
 - `{prefix}_{environment_id}_sha` — SHA256 fingerprint used for cross-process change detection
+
+- Redis Cluster is not supported, as it may keep the two keys on different nodes.
+- In a web server that forks, create the store in the post-fork hook: a refresh timer started before the fork does not run in the workers.
 
 ## Caching feature state in Memcache
 

@@ -153,10 +153,25 @@ module FeatureHub
       def initialize: (repository: FeatureHubRepository, ?filename: String?) -> void
     end
 
-    class RedisSessionStore < RawUpdateFeatureListener
+    class SharedSessionStore < RawUpdateFeatureListener
+      def connected?: () -> bool
+    end
+
+    class RedisSessionStoreOptions
+      attr_reader prefix: String
+      attr_reader backoff_timeout: Integer
+      attr_reader retry_update_count: Integer
+      attr_reader refresh_timeout: Integer
+      attr_reader logger: untyped
+      attr_reader db: Integer
+
+      def initialize: (?Hash[Symbol, untyped]? opts) -> void
+    end
+
+    class RedisSessionStore < SharedSessionStore
       SOURCE: String
 
-      def initialize: (connection_string: String, repository: FeatureHubRepository, ?opts: { namespace: Integer?, prefix: String?, timeout: Integer?, password: String?, logger: untyped }?) -> void
+      def initialize: (untyped connection_or_client, FeatureHubConfig config, ?(RedisSessionStoreOptions | Hash[Symbol, untyped])? opts) -> void
     end
 
     class MemcacheSessionStoreOptions
@@ -169,12 +184,10 @@ module FeatureHub
       def initialize: (?Hash[Symbol, untyped]? opts) -> void
     end
 
-    class MemcacheSessionStore < RawUpdateFeatureListener
+    class MemcacheSessionStore < SharedSessionStore
       SOURCE: String
 
       def initialize: (untyped connection_or_client, FeatureHubConfig config, ?(MemcacheSessionStoreOptions | Hash[Symbol, untyped])? opts) -> void
-
-      def connected?: () -> bool
     end
 
     class PercentageCalculator
