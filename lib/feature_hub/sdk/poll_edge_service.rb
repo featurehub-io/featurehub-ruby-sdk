@@ -28,6 +28,10 @@ module FeatureHub
         @sha_context = nil
         # the context, and the ETag and features that belong to it, change together
         @context_lock = Monitor.new
+        # whether the features are those of the context
+        @context_loaded = false
+        # held while fetching a context's features
+        @request_lock = Monitor.new
 
         generate_url
       end
@@ -51,13 +55,14 @@ module FeatureHub
       end
 
       def context_change(new_header)
-        return unless use_context(new_header)
+        return if !use_context(new_header) && @context_loaded
 
-        if active || (@polled_once && !@stopped)
-          get_updates
-        else
-          poll
-        end
+        # whoever else asked for the same context may have fetched it meanwhile
+        @request_lock.synchronize { fetch_context unless @context_loaded || @stopped }
+      end
+
+      def current_context?(header)
+        @context_lock.synchronize { header == @context.to_s }
       end
 
       def close
@@ -70,6 +75,15 @@ module FeatureHub
 
       private
 
+      # Once closed, it fetches the features but does not start polling again
+      def fetch_context
+        if active || @polled_once || @cancel
+          get_updates
+        else
+          poll
+        end
+      end
+
       # Returns whether it is a different context
       def use_context(new_header)
         @context_lock.synchronize do
@@ -77,6 +91,7 @@ module FeatureHub
 
           # the ETag is of the features for the old context
           @etag = nil
+          @context_loaded = false
           @context = new_header
           @sha_context = ContextHeader.context_sha(@context)
           true
@@ -143,12 +158,14 @@ module FeatureHub
           when 236
             success(resp, context)
             stopped_task
-            @repository.mark_environment_stale
+            @repository.mark_environment_stale unless @cancel
           when 400..499 # the key is not accepted, and asking again will not change that
-            @repository.notify("failed", nil, "polling")
-            @cancel = true
-            stopped_task
             @logger&.error("featurehub: API key rejected with status #{resp.status}, stopping polling")
+            closed = @cancel
+            @cancel = true
+            # before telling listeners, who may ask for features; if closed, it is no longer the repository's connection
+            stopped_task
+            @repository.notify("failed", nil, "polling") unless closed
           when 503 # dacha busy
             @logger&.debug("featurehub: dacha is busy, trying again")
           else
@@ -170,6 +187,7 @@ module FeatureHub
           return if context != @context
 
           @repository.notify("features", features, "polling")
+          @context_loaded = true
           # only once the features are in use, or the server would keep replying that nothing has changed
           @etag = resp.headers["etag"]
         end

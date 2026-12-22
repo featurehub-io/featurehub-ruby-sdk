@@ -49,11 +49,14 @@ module FeatureHub
         @delivery = Monitor.new
         @closing = Concurrent::Event.new
         @connected = false
+        # Whether what FeatureHub sent before the first read has still to be written
+        @reconciling = false
         @read_only = config.read_only?
 
         refresh_timeout = @read_only ? options.read_only_refresh_timeout : options.refresh_timeout
+        raise ArgumentError, "refresh_timeout must be more than 0" unless refresh_timeout.positive?
+
         reason = refusal(config)
-        reason ||= "refresh_timeout must be more than 0" if @read_only && !refresh_timeout.positive?
         if reason
           raise ArgumentError, "#{name} store not attached: #{reason}" if @read_only
 
@@ -153,6 +156,10 @@ module FeatureHub
       def refusal(config)
         return "it needs an API key, which names the environment" if config.api_keys.empty?
 
+        if config.api_keys.size > 1
+          return "it holds one environment's features, and there are #{config.api_keys.size} API keys"
+        end
+
         unless config.client_evaluated
           return "features of a server-evaluated API key belong to one context, and must not be shared"
         end
@@ -172,10 +179,13 @@ module FeatureHub
       end
 
       def start_timer(refresh_timeout)
-        @task = Concurrent::TimerTask.new(execution_interval: refresh_timeout, run_now: false) do
-          check_for_updates
-        end
+        @task = Concurrent::TimerTask.new(execution_interval: refresh_timeout, run_now: false) { refresh }
         @task.execute
+      end
+
+      def refresh
+        reconcile if @reconciling
+        check_for_updates
       end
 
       # Loads the stored features if they are not the ones this process last saw. If none are stored, changes nothing.
@@ -203,7 +213,7 @@ module FeatureHub
           next if features.nil?
 
           @logger&.debug("[featurehubsdk] loading #{features.size} feature(s) from #{name}")
-          @repository.notify("features", features, self.class::SOURCE)
+          @repository.replace_features(features, self.class::SOURCE)
           @last_sha = sha
           @last_features = features
         end
@@ -215,25 +225,30 @@ module FeatureHub
         return unless FeatureHubRepository::YAML_SOURCES.include?(source)
 
         @delivery.synchronize do
-          @repository.notify("features", @last_features, self.class::SOURCE) if @last_features && connected?
+          @repository.replace_features(@last_features, self.class::SOURCE) if @last_features && connected?
         end
       end
 
       # The first read. If FeatureHub's features arrived first, the stored ones may be older, so they do not replace
       # them: FeatureHub's are written instead, as when a full set arrives later.
       def load_features
-        features = @repository.feature_hub_features
-        write_over_stored(features) if features
-        check_for_updates
+        @reconciling = true
+        refresh
       end
 
-      def write_over_stored(features)
+      # If the store cannot be read, the next refresh tries again. The features are taken from the repository while no
+      # update can be written, or they could undo one.
+      def reconcile
         @mutex.synchronize do
-          @known_features = features
-          @unwritten = features
-          stored, = read_changes
-          @last_features = stored
-          write_full_set(features)
+          features = @repository.feature_hub_features
+          if features
+            @known_features = features
+            @unwritten = features
+            stored, = read_changes
+            @last_features = stored if stored
+            write_full_set(features)
+          end
+          @reconciling = false
         end
       rescue StandardError => e
         @logger&.error("[featurehubsdk] unable to read features from #{name}: #{e.message}")

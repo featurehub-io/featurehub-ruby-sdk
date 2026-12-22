@@ -10,9 +10,11 @@ RSpec.describe "connecting to FeatureHub" do
   let(:key) { "omuco/isaan/ling*orm" }
   let(:value) { { is: "ling" } }
   let(:status) { { is: 200 } }
+  let(:gate) { {} }
   let(:edge) do
     FakeEdge.new do |request|
       if request.target.include?("?apiKey")
+        gate[:queue]&.pop
         [status[:is], { "etag" => "\"tofu\"" }, body]
       else
         request.stream("event: features\nid: 1\ndata: #{JSON.generate(features)}\n\n")
@@ -135,6 +137,49 @@ RSpec.describe "connecting to FeatureHub" do
       config.new_context.user_key("กรณ์นภัส".b).build
       expect(requests.last.headers["x-featurehub"]).to start_with("userkey=%E0%B8%81")
       expect(config.repository).to be_ready
+    end
+  end
+
+  # same-context-asked-again
+  describe "asking for the same context again" do
+    let(:key) { "omuco/isaan/ling" }
+    let(:contexts) { Array.new(2) { config.new_context.user_key("orm") } }
+
+    { use_polling_edge_service: 0, use_passive_polling_edge_service: 30 }.each do |use, interval|
+      it "fetches its features only if that failed before, with #{use}(#{interval})" do
+        config.public_send(use, interval)
+        status[:is] = 503
+        contexts.first.build
+        expect(config.repository).not_to be_ready
+        status[:is] = 200
+        contexts.first.build
+        expect([config.repository.ready?, requests.size]).to eq([true, 2])
+        contexts.each(&:build)
+        expect([config.repository.ready?, requests.size]).to eq([true, 2])
+      end
+    end
+
+    it "waits for the request that is being made" do
+      config.use_polling_edge_service(30)
+      queue = gate[:queue] = Queue.new
+      contexts
+      first = Thread.new { contexts.first.build }
+      wait_until { queue.num_waiting == 1 }
+      second = Thread.new { contexts.last.build.string("shop") }
+      expect(second.join(0.1)).to be_nil
+      queue << true
+      expect(second.value).to eq("ling")
+      first.join
+      expect(requests.size).to eq(1)
+    end
+
+    # polling-context-change-after-close
+    it "makes one request after it is closed, and does not start polling" do
+      config.use_polling_edge_service(30)
+      service = config.init.get_or_create_edge_service
+      service.close
+      service.context_change("userkey=orm")
+      expect([requests.size, service.active, config.repository.ready?]).to eq([2, false, true])
     end
   end
 
@@ -287,6 +332,22 @@ RSpec.describe "connecting to FeatureHub" do
       expect([config.connection_failed?, config.environment_stale?]).to eq([false, true])
     end
 
+    it "has stopped by the time it tells listeners" do
+      config.use_passive_polling_edge_service(30)
+      config.add_connection_listener { events << Thread.new { config.value("shop", "tofu") }.value }
+      status[:is] = 401
+      Thread.new { config.init }.join(5)
+      expect([events, requests.size]).to eq([["tofu"], 1])
+    end
+
+    it "ignores the rejection of a connection that has been closed" do
+      service = config.init.get_or_create_edge_service
+      status[:is] = 401
+      service.close
+      service.send(:get_updates)
+      expect([config.connection_failed?, config.repository.ready?]).to eq([false, true])
+    end
+
     it "tells a late listener at once, a failure first" do
       config.repository.mark_environment_stale
       config.repository.notify(:failed, nil)
@@ -311,6 +372,14 @@ RSpec.describe "connecting to FeatureHub" do
       config.add_connection_listener(events.method(:push))
       config.get_or_create_edge_service.send(:process_config, { "edge.stale" => true })
       expect(events).to eq([:environment_stale])
+    end
+
+    it "is told by a stream that has already stopped" do
+      config.use_streaming_edge_service
+      service = config.get_or_create_edge_service
+      config.add_connection_listener { events << service.stopped }
+      service.send(:process_error, SSE::Errors::HTTPStatusError.new(401, "Fwend"))
+      expect(events).to eq([true])
     end
 
     it "can be asked about after the config is closed" do

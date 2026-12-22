@@ -262,6 +262,8 @@ module FeatureHub
 
       def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
 
+      def replace_features: (Array[FeatureState] features, String source) -> void
+
       def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
     end
 
@@ -405,6 +407,9 @@ module FeatureHub
     end
 
     class PollingEdgeService < EdgeService
+      def initialize: (InternalFeatureRepository repository, Array[String] api_keys, String edge_url, Numeric interval, ?untyped logger, ?headers: Hash[untyped, untyped]) -> void
+
+      def current_context?: (String header) -> bool
     end
 
     class PassivePollingEdgeService < PollingEdgeService

@@ -34,8 +34,13 @@ does (a space is `%20`, no longer `+`), attributes are sorted, and an empty cont
 header.
 - very small and very large numbers in the header are written as JavaScript writes them.
 
+- fix: building a context that has the same attributes as the one before left the repository not ready. It now waits for
+the features if they are being fetched, and asks again if they could not be.
+- fix: a context value that is not marked as UTF-8, as in a Rack header, is taken to be UTF-8.
+
 Redis and Memcache stores:
 
+- they do not attach if the config has several API keys, and log an error, as they hold one environment's features.
 - fix: `MemcacheSessionStore` never saved live updates, as it did not register itself with the repository. It now
 does, so remove any `register_raw_update_listener` call you made for it.
 - fix: `MemcacheSessionStore` could overwrite another process's features after losing a race to write, leave its two
@@ -76,7 +81,9 @@ rather than a string, raised an error. It now does not match, "not equals" and "
 `viewer` is now excluded by "excludes admin".
 - numbers support only "equals", "not equals" and the greater and less comparisons; other conditions never match.
 - IP address rules support only IPv4: an IPv6 address or block never matches, "not equals" and "excludes" included.
-- in regular expressions, `^` and `$` are the ends of the whole value, not of a line.
+- regular expressions are read as JavaScript reads them, as in Edge. `^` and `$` are the ends of the whole value, not of a
+line, and patterns such as `^[\w-.]+$`, which never matched, now do. Ruby's own syntax, such as `(?i)`, never matches.
+- a date or time that is not real, such as `24:00:00`, never matches.
 - the `sem_version` gem is no longer a dependency.
 
 Connecting to FeatureHub:
@@ -84,6 +91,9 @@ Connecting to FeatureHub:
 - fix: features removed from FeatureHub stayed in the repository until the process restarted. A full set of features now
 removes those it does not have. With several API keys, their features are one set, and raw update listeners are
 given them in one call.
+- fix: a feature that was deleted and made again with the same key kept its old value until its version passed the old
+one's, if both happened between two updates.
+- fix: a raw update listener that raised an error kept the update from those registered after it.
 - fix: polling could keep the features of the previous context, or keep a response it could not read, as it sent their
 ETag again.
 - every 4xx response now stops polling or streaming for good, where only 400 and 404 stopped polling, and the next

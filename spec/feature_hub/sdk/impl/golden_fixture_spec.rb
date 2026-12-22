@@ -45,6 +45,49 @@ RSpec.describe "rollout strategies conformance" do
     end
   end
 
+  def matches?(type, conditional, value, supplied)
+    strategy = { "id" => "orm", "value" => "x",
+                 "attributes" => [{ "conditional" => conditional, "fieldName" => "f", "type" => type,
+                                    "values" => [value] }] }
+    evaluate([strategy], { "f" => [supplied] }, "isaan").first
+  end
+
+  # rollout-strategies.yaml matchers.regex_vectors, and others checked with Node
+  [['^[\w-\.]+$', "kwong-pastry.co", true], ['^[\w-.]+$', "kwong-pastry.co", true], ['^a\_b$', "a_b", true],
+   ["^a[^]b$", "a\nb", true], ['^\s$', "\u00a0", true], ['^\S$', "\u00a0", false], ['^[\S]$', "\u2003", false],
+   ["^a.b$", "a\rb", false], ["[]", "a", false], ['é\b', "é", false], ['\bé', "aé", true], ['^\h\Z$', "hZ", true],
+   ["^[a&&b]+$", "a&b", true], ["^{,2}$", "{,2}", true], ["^[+--]+$", "+,-", true], ["a++", "aa", false],
+   ["^*", "a", false], ["(?i)LING", "ling", false], ["(?<=orm)korn", "ormkorn", true]].each do |pattern, text, result|
+    it "finds #{pattern} in #{text.inspect}: #{result}" do
+      expect(matches?("STRING", "REGEX", pattern, text)).to be(result)
+    end
+  end
+
+  # matchers.invalid_date_vectors
+  it "takes only real dates and times" do
+    aggregate_failures do
+      %w[2020-13-45 2020-00-10 2020-02-30 2021-02-29 2020-04-31 2020-02-30T10:00:00Z 2021-05-05T24:00:00Z
+         2021-05-05T10:60:00Z 2021-05-05T23:59:60Z 2021-05-05T10:00:00+24:00 2021-05-05T10:00:00+05:75
+         2021-05-05T10:00:00+99:99].each do |text|
+        %w[DATE DATETIME].each { |type| expect(matches?(type, "NOT_EQUALS", "1999-01-01", text)).to be(false), text }
+      end
+      %w[2020-02-29 2021-05-05T23:59:59Z 2021-05-05T10:00:00+23:59].each do |text|
+        %w[DATE DATETIME].each { |type| expect(matches?(type, "NOT_EQUALS", "1999-01-01", text)).to be(true), text }
+      end
+    end
+  end
+
+  it "does not match an attribute of a type it does not know" do
+    ["COLOUR", nil].product(%w[EQUALS NOT_EQUALS EXCLUDES REGEX]).each do |type, conditional|
+      expect(matches?(type, conditional, "tofu", "char-siu")).to be(false)
+    end
+  end
+
+  it "takes a session without values to be the percentage key, and so none, rather than the user" do
+    strategies = [{ "id" => "b", "percentage" => 1_000_000, "value" => "all" }]
+    expect(evaluate(strategies, { session: [], userkey: "orm" }, "fv").first).to be(false)
+  end
+
   it "is not affected by a strategy with neither a percentage nor attributes" do
     strategies = [{ "id" => "a", "value" => "never" }, { "id" => "b", "percentage" => 1_000_000, "value" => "all" }]
     expect(evaluate(strategies, { userkey: "orm" }, "fv")).to eq([true, "all"])

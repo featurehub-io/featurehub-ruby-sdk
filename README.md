@@ -349,7 +349,7 @@ If you also connect to FeatureHub, its features replace those from the file when
 
 `RedisSessionStore` shares one copy of an environment's features between processes in Redis. When it is created it loads any stored features into the repository, so they are available before FeatureHub answers. It then follows live updates and writes the changes back, including features that have been removed. A background timer picks up what other processes have written.
 
-It needs a client-evaluated API key. Server-evaluated features belong to one context, so they must not be shared: with a server-evaluated key, or no API key, the store logs an error and does not attach, and the SDK carries on without it. `store.connected?` tells you whether it attached.
+It needs a client-evaluated API key. Server-evaluated features belong to one context, so they must not be shared: with a server-evaluated key, several API keys, or none, the store logs an error and does not attach, and the SDK carries on without it. `store.connected?` tells you whether it attached.
 
 Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
 
@@ -397,7 +397,7 @@ Redis keys used, always written together in a `WATCH`/`MULTI`/`EXEC` transaction
 
 `MemcacheSessionStore` shares one copy of an environment's features between processes in Memcache. When it is created it loads any stored features into the repository, so they are available before FeatureHub answers. It then follows live updates and writes the changes back, including features that have been removed. A background timer picks up what other processes have written.
 
-It needs a client-evaluated API key. Server-evaluated features belong to one context, so they must not be shared: with a server-evaluated key, or no API key, the store logs an error and does not attach, and the SDK carries on without it. `store.connected?` tells you whether it attached.
+It needs a client-evaluated API key. Server-evaluated features belong to one context, so they must not be shared: with a server-evaluated key, several API keys, or none, the store logs an error and does not attach, and the SDK carries on without it. `store.connected?` tells you whether it attached.
 
 Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
 
@@ -450,7 +450,7 @@ config.new_context.user_key("user-123").build.feature("MY_FLAG").boolean
 - The store is never written to. Redis credentials need only `GET` and `MGET`, and what your client needs to connect.
 - `config.repository.ready?` is false until features have been read. If there are none yet, or the store is out of reach, it keeps looking. Once ready, it keeps the features it has if the store fails or is emptied.
 - With a `LocalYamlStore` as well, the features from Redis or Memcache replace those from the file once they have been read. To override them locally, use `LocalYamlValueInterceptor`.
-- As there is no other source of features, a mistake raises an `ArgumentError` rather than being logged: no API key, a server-evaluated key, no store, or a `refresh_timeout` that is not more than 0.
+- As there is no other source of features, a mistake raises an `ArgumentError` rather than being logged: no API key, one without an environment id, a server-evaluated key, no store, or a `refresh_timeout` that is not more than 0.
 - In a web server that forks, create the config and the store in the post-fork hook.
 
 ## Custom raw update listeners

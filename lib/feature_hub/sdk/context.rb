@@ -103,8 +103,8 @@ module FeatureHub
       end
 
       def default_percentage_key
-        key = [ContextKeys::SESSION, ContextKeys::USERKEY].map { |name| get_attr(name) }.find { |values| !values.empty? }
-        key&.map { |value| ContextHeader.wire_value(value) }&.join(",")
+        name = [ContextKeys::SESSION, ContextKeys::USERKEY].find { |key| attribute?(key) }
+        name && get_attr(name).map { |value| ContextHeader.wire_value(value) }.join(",")
       end
 
       def enabled?(key)
@@ -208,14 +208,8 @@ module FeatureHub
 
         if @old_header.nil? && new_header.empty?
           @edge.poll
-        elsif new_header != @old_header
-          # raises if the context cannot be used, before anything has changed
-          @edge.check_context(new_header) if @edge.respond_to?(:check_context)
-
-          @old_header = new_header
-          @repo.not_ready!
-
-          @edge.context_change(new_header)
+        else
+          change_context(new_header)
         end
 
         self
@@ -228,6 +222,22 @@ module FeatureHub
       def feature(key)
         EdgeService.refresh(@edge)
         super
+      end
+
+      private
+
+      def change_context(new_header)
+        # another context, or this one before, may have asked for the same
+        current = @edge.respond_to?(:current_context?) && @edge.current_context?(new_header)
+        return if new_header == @old_header && !current
+
+        # raises if the context cannot be used, before anything has changed
+        @edge.check_context(new_header) if @edge.respond_to?(:check_context)
+
+        @old_header = new_header
+        @repo.not_ready! unless current
+        # if it is the current one, this waits for its features, or asks again if they could not be fetched
+        @edge.context_change(new_header)
       end
     end
   end

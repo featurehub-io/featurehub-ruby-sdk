@@ -9,8 +9,6 @@ module FeatureHub
         super
         @closed = false
         @requested_at = nil
-        # one request at a time; those who waited for it find the features fresh
-        @request_lock = Monitor.new
       end
 
       def poll
@@ -20,6 +18,7 @@ module FeatureHub
       def refresh_if_stale
         return unless stale?
 
+        # one request at a time; those who waited for it find the features fresh
         @request_lock.synchronize { request if stale? }
       end
 
@@ -27,15 +26,9 @@ module FeatureHub
         @interval = interval
       end
 
-      # Fetches the features for the new context, whatever the interval
-      def context_change(new_header)
-        return unless use_context(new_header)
-
-        @request_lock.synchronize { request unless @stopped }
-      end
-
       def close
         @closed = true
+        @cancel = true
       end
 
       def active
@@ -43,6 +36,11 @@ module FeatureHub
       end
 
       private
+
+      # Whatever the interval
+      def fetch_context
+        request
+      end
 
       # With an interval of 0 there is only the first request
       def stale?

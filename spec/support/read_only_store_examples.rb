@@ -56,8 +56,22 @@ RSpec.shared_examples "a read-only store" do |write_commands, read_command|
       expect(repository.feature("tofu_key")).to be_exists
       expect(repository.feature("orm_key")).not_to be_exists
     end
-    expect(repository).not_to receive(:notify)
+    expect(repository).not_to receive(:replace_features)
     refresh
+  end
+
+  # read_only.repository.full_sets
+  it "replaces what the repository holds, whatever its versions" do
+    seed([feature("ling", 7)])
+    store
+    seed([feature("ling", 1, "always wonder").merge("id" => "fiona")])
+    refresh
+    expect(repository.feature("ling_key").string).to eq("always wonder")
+    seed([feature("ling", 0, "uni").merge("id" => "fiona"), orm])
+    refresh
+    expect(repository.feature("ling_key").string).to eq("uni")
+    repository.notify("features", [feature("ling", 9, "juad")], "local-yaml")
+    expect(repository.feature("ling_key").string).to eq("uni")
   end
 
   it "refreshes every 5 seconds unless told otherwise" do

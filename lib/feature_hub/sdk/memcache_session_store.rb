@@ -87,10 +87,6 @@ module FeatureHub
         @known_features = features
       end
 
-      def base_when_empty
-        @known_features
-      end
-
       def exchange
         json, cas = @client.get_cas(item_key)
         stored = parse(json)

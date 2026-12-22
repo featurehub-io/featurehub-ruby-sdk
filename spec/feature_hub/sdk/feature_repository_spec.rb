@@ -401,4 +401,47 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       expect(repo.settled_revision).not_to be_nil
     end
   end
+
+  # featurehub-protocol.yaml conformance: recreated-feature
+  describe "a feature that is deleted and made again with the same key" do
+    let(:repo) { described_class.new }
+
+    def ling_orm(id, version, value)
+      { "id" => id, "key" => "ling-orm", "version" => version, "type" => "STRING", "value" => value, "l" => false }
+    end
+
+    def value_after(status, data, source)
+      repo.notify("features", [ling_orm("1", 7, "keep silent")], "streaming")
+      repo.notify(status, data, source)
+      repo.feature("ling-orm").string
+    end
+
+    it "is replaced by a full set from FeatureHub, but only if its id is different" do
+      %w[streaming polling unknown].each do |source|
+        expect(value_after("features", [ling_orm("2", 1, "always wonder")], source)).to eq("always wonder")
+        repo.notify("delete_feature", ling_orm("2", 1, nil), source)
+      end
+      expect(value_after("features", [ling_orm("1", 6, "always wonder")], "streaming")).to eq("keep silent")
+    end
+
+    it "is not replaced by a single update, or a store that may be out of date" do
+      expect(value_after("feature", ling_orm("2", 1, "always wonder"), "streaming")).to eq("keep silent")
+      %w[redis-store memcache-store].each do |source|
+        expect(value_after("features", [ling_orm("2", 1, "always wonder")], source)).to eq("keep silent")
+      end
+    end
+  end
+
+  it "gives an update to the other raw listeners if one fails" do
+    allow(Concurrent::Future).to receive(:execute) { |&block| block.call }
+    logger = double(debug: nil, error: nil)
+    repo = described_class.new(nil, logger)
+    failing = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener)
+    allow(failing).to receive(:process_updates).and_raise("Fwend")
+    listener = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener)
+    expect(listener).to receive(:process_updates).with([], "streaming")
+    [failing, listener].each { |l| repo.register_raw_update_listener(l) }
+    repo.notify("features", [], "streaming")
+    expect(logger).to have_received(:error).with(/listener failed: Fwend/)
+  end
 end

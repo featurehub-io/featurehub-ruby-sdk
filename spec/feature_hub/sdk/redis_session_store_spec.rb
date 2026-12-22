@@ -530,6 +530,56 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
       expect(stored).to eq([ling])
     end
 
+    # feature-store.yaml conformance: redis-refuses, memcache-refuses
+    it "does not attach with several API keys" do
+      several = FeatureHub::Sdk::FeatureHubConfig.new("http://localhost:8085",
+                                                      %w[omuco/isaan/ling*orm omuco/uni/fiona*])
+      expect(new_store(several)).not_to be_connected
+      expect(logger).to have_received(:error).with(/there are 2 API keys/)
+      several.repository.notify("features", [ling], "streaming")
+      expect(stored).to be_nil
+    end
+
+    it "refuses a refresh_timeout that is not more than 0" do
+      [0, -1].each do |timeout|
+        expect { new_store(config, options.merge(refresh_timeout: timeout)) }
+          .to raise_error(ArgumentError, /refresh_timeout must be more than 0/)
+      end
+    end
+
+    it "writes FeatureHub's full set once the store can be read, if it could not be at the start" do
+      seed([ling, tofu])
+      repository.notify("features", [ling, orm], "streaming")
+      down = true
+      allow(client).to receive(:get).and_wrap_original do |original, *args|
+        raise IOError, "offline" if down
+
+        original.call(*args)
+      end
+      store
+      down = false
+      expect(stored_versions).to eq("ling" => 1, "tofu" => 1)
+      store.send(:refresh)
+      expect(stored_versions).to eq("ling" => 1, "orm" => 1)
+      expect(repository.feature("tofu_key")).not_to be_exists
+    end
+
+    it "does not undo a deletion that is made as it starts" do
+      repository.notify("features", [ling, orm], "streaming")
+      allow(repository).to receive(:feature_hub_features).and_wrap_original do |original|
+        features = original.call
+        # it has to wait for the store to write these
+        deleting = Thread.new { repository.notify("delete_feature", orm, "streaming") }
+        deleting.join(0.05)
+        (@deletions ||= []) << deleting
+        features
+      end
+      store
+      @deletions.each(&:join)
+      expect(stored_versions).to eq("ling" => 1)
+      expect(repository.feature("orm_key")).not_to be_exists
+    end
+
     it "carries on if the store is unreachable when FeatureHub's full set came first" do
       repository.notify("features", [ling], "streaming")
       calls = 0

@@ -96,6 +96,11 @@ module FeatureHub
         end
       end
 
+      # Gives the repository a full set that is right whatever it holds, as from the only source there is
+      def replace_features(features, source)
+        @update_lock.synchronize { apply_update("features", features, source, only_source: true) }
+      end
+
       def feature(key, attrs = nil)
         holder = @features[key.to_sym] || make_feature_holder(key.to_sym)
         return holder unless attrs
@@ -164,7 +169,7 @@ module FeatureHub
         @logger&.error("[featurehubsdk] a connection listener failed: #{e.message}")
       end
 
-      def apply_update(status, data, source = "unknown")
+      def apply_update(status, data, source = "unknown", only_source: false)
         return unless status
 
         if %i[failed failure].include?(status.to_sym)
@@ -183,7 +188,7 @@ module FeatureHub
           end
 
           data = data.select { |feature| valid_feature?(feature, source) }
-          update_features(data)
+          update_features(data, only_source, !STORE_SOURCES.include?(source))
           # another process's features, from a shared store, came from FeatureHub too, but a file's did not
           @feature_hub_set = !STORE_SOURCES.include?(source) || (@feature_hub_set && !YAML_SOURCES.include?(source))
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
@@ -227,9 +232,14 @@ module FeatureHub
         false
       end
 
-      # This is every feature there is, so any others have gone
-      def update_features(data)
-        data.each { |feature| update_feature(feature) }
+      # This is every feature there is, so any others have gone. A shared store's may be out of date, though, unless it
+      # is the only source.
+      def update_features(data, only_source, from_feature_hub)
+        data.each do |feature|
+          update_feature(feature) do |holder|
+            only_source || (from_feature_hub && made_again?(feature, holder))
+          end
+        end
 
         keys = data.to_set { |feature| feature["key"].to_sym }
         @features.to_a.each do |key, holder|
@@ -244,10 +254,17 @@ module FeatureHub
         executor = raw_listener_executor
         @deliveries += 1
         Concurrent::Future.execute(executor: executor) do
-          listeners.each(&block)
+          listeners.each { |listener| deliver(listener, &block) }
         ensure
           @update_lock.synchronize { @deliveries -= 1 }
         end
+      end
+
+      # One that fails does not keep the update from the others
+      def deliver(listener)
+        yield listener
+      rescue StandardError => e
+        @logger&.error("[featurehubsdk] a raw update listener failed: #{e.message}")
       end
 
       # How many updates the raw listeners have still to be given
@@ -268,6 +285,7 @@ module FeatureHub
         @raw_listener_executor
       end
 
+      # The block says whether to replace the feature held even if its version is higher
       def update_feature(feature_state)
         key = feature_state["key"].to_sym
         holder = @features[key]
@@ -276,7 +294,15 @@ module FeatureHub
           return
         end
 
-        holder.update_feature_state(feature_state) if replaces?(feature_state, holder)
+        return unless replaces?(feature_state, holder) || (block_given? && yield(holder))
+
+        holder.update_feature_state(feature_state)
+      end
+
+      # A feature keeps its id, so this one has the key of one that was deleted, and its versions started again
+      def made_again?(feature_state, holder)
+        id = feature_state["id"]
+        !id.nil? && !holder.id.nil? && id != holder.id
       end
 
       # A server-evaluated feature changes value, but not version, with the context; and a store's feature can have

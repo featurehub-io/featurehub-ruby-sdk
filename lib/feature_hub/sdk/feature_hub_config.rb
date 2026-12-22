@@ -49,6 +49,10 @@ module FeatureHub
           raise ArgumentError, "read-only mode needs an API key, which names the environment"
         end
         raise ArgumentError, "read-only mode needs a client-evaluated API key" unless api_key.include?("*")
+        if api_key.strip.split("/")[-2].to_s.strip.empty?
+          raise ArgumentError,
+                "read-only mode needs an API key with an environment id, as nothing is stored without one"
+        end
 
         config = new(nil, [api_key.strip], repository, nil, logger)
         config.send(:only_read, api_key.strip)

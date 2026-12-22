@@ -253,6 +253,13 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
       expect { described_class.read_only("omuco/isaan/ling") }.to raise_error(ArgumentError, /client-evaluated/)
     end
 
+    it "needs a key with an environment id" do
+      ["ling*orm", "/ling*orm", "omuco//ling*orm", "omuco/ /ling*orm"].each do |key|
+        expect { described_class.read_only(key) }.to raise_error(ArgumentError, /environment id/)
+      end
+      expect(described_class.read_only("isaan/ling*orm").environment_id).to eq("isaan")
+    end
+
     it "needs a shared store" do
       config = described_class.read_only("omuco/isaan/ling*orm")
       expect { config.init }.to raise_error(ArgumentError, /needs a RedisSessionStore or MemcacheSessionStore/)

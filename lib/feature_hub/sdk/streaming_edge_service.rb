@@ -105,8 +105,9 @@ module FeatureHub
 
       def fail_permanently(reason)
         @logger&.error("featurehub: #{reason}, stopping streaming")
-        @repository.notify("failure", nil, "streaming")
+        # first, as listeners may ask for another connection
         stop
+        @repository.notify("failure", nil, "streaming")
       end
 
       # The key alone means these are the last features there will be, whatever its value

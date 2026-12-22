@@ -3,6 +3,7 @@
 require "time"
 require_relative "../context_header"
 require_relative "ipv4_block"
+require_relative "javascript_pattern"
 require_relative "semantic_version"
 
 module FeatureHub
@@ -96,30 +97,9 @@ module FeatureHub
 
         # An invalid pattern never matches
         def found?(pattern, supplied)
-          Regexp.new(ruby_pattern(pattern)).match?(supplied)
+          JavascriptPattern.compile(pattern).match?(supplied)
         rescue RegexpError, Encoding::CompatibilityError
           false
-        end
-
-        # Patterns are JavaScript's, where ^ and $ are the ends of the string, not of a line, and [ is an ordinary
-        # character inside a class.
-        def ruby_pattern(pattern)
-          in_class = false
-          pattern.gsub(/\\.|\[\^|[\[\]^$]/m) do |token|
-            case token
-            when "[", "[^"
-              next token.sub("[", "\\[") if in_class
-
-              in_class = true
-              token
-            when "]"
-              in_class = false
-              token
-            when "^" then in_class ? token : "\\A"
-            when "$" then in_class ? token : "\\z"
-            else token
-            end
-          end
         end
       end
 
@@ -162,7 +142,8 @@ module FeatureHub
           return nil if match.nil?
 
           year, month, day, hour, minute, second = match.captures[0..5].map(&:to_i)
-          return nil unless Date.valid_date?(year, month, day)
+          # Time would take 24:00 and :60 to be the next day and minute
+          return nil unless Date.valid_date?(year, month, day) && hour < 24 && second < 60
 
           Time.new(year, month, day, hour, minute, second, offset(match[7])).getutc
         rescue ArgumentError
