@@ -197,8 +197,9 @@ module FeatureHub
       end
 
       def write_full_set(features)
-        removed = without(@last_features || [], ids_of(features))
-        removed_ids = ids_of(removed)
+        removed_ids = ids_of(@last_features || []) - ids_of(features)
+        # including any that could not be written, which are newer than those stored
+        removed = without(merge_features(@known_features || [], @last_features || []), ids_of(features))
         # as in the repository, an older version does not replace a newer one
         known = ids_and_features(@known_features || [])
         @known_features = features.map { |f| [f, known[f["id"]]].compact.max_by { |v| version_of(v) } }

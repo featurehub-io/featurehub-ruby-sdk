@@ -741,6 +741,21 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
       expect(repository.feature("orm_key")).to be_exists
     end
 
+    it "covers a version, or a feature, that could not be written before a full set left it out" do
+      while_down do
+        repository.notify("feature", feature("orm", 3), "streaming")
+        repository.notify("feature", tofu, "streaming")
+        repository.notify("features", [ling], "streaming")
+      end
+      seed([ling2, feature("orm", 3), tofu])
+      store.send(:check_for_updates)
+      aggregate_failures do
+        expect(repository.feature("ling_key").version).to eq(2)
+        expect(repository.feature("orm_key")).not_to be_exists
+        expect(repository.feature("tofu_key")).not_to be_exists
+      end
+    end
+
     it "covers the version that its last attempt found" do
       store.instance_variable_set(:@retry_update_count, 1)
       orm2 = feature("orm", 2)
