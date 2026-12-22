@@ -641,4 +641,94 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       expect(repository.feature("ling_key")).to be_exists
     end
   end
+
+  # feature-store.yaml conformance: memcache-undelivered
+  describe "a newer feature from another process" do
+    let(:repository) { config.repository }
+    let(:newer) { feature("ling", 2, "always wonder") }
+
+    def expect_delivered_once
+      notified = 0
+      allow(repository).to receive(:notify).and_wrap_original do |original, *args|
+        notified += 1
+        original.call(*args)
+      end
+      2.times { store.send(:check_for_updates) }
+      expect(repository.feature("ling_key").string).to eq("always wonder")
+      expect(notified).to eq(1)
+    end
+
+    it "is delivered after a write that merged it" do
+      seed([ling])
+      store
+      seed([newer])
+      repository.notify("feature", orm, "streaming")
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1)
+      expect_delivered_once
+    end
+
+    it "is delivered after a lost race" do
+      seed([ling])
+      store
+      before_next_write(:set_cas) { seed([newer]) }
+      repository.notify("feature", orm, "streaming")
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1)
+      expect_delivered_once
+    end
+
+    it "is delivered when there was nothing to write" do
+      seed([ling])
+      store
+      seed([newer, orm])
+      repository.notify("feature", orm, "streaming")
+      expect_delivered_once
+    end
+
+    it "is delivered, once, if FeatureHub answered first with an older set" do
+      repository.notify("features", [ling, orm], "streaming")
+      seed([newer])
+      expect(repository).to receive(:notify).once.and_call_original
+      store
+      2.times { store.send(:check_for_updates) }
+      expect(repository.feature("ling_key").string).to eq("always wonder")
+      expect(repository.feature("orm_key")).to be_exists
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1)
+    end
+  end
+
+  # feature-store.yaml conformance: memcache-refresh-keeps-newer
+  describe "a refresh while an update waits to be written" do
+    let(:repository) { config.repository }
+    let(:waiting) { [] }
+
+    before do
+      seed([ling])
+      store
+      allow(Concurrent::Future).to receive(:execute) { |&block| waiting << block }
+    end
+
+    it "keeps the update, and delivers what is stored afterwards" do
+      repository.notify("feature", orm, "streaming")
+      seed([feature("ling", 2)])
+      store.send(:check_for_updates)
+      expect(repository.feature("orm_key")).to be_exists
+
+      waiting.shift.call
+      store.send(:check_for_updates)
+      aggregate_failures do
+        expect(repository.feature("orm_key")).to be_exists
+        expect(repository.feature("ling_key").version).to eq(2)
+        expect(stored_versions).to eq("ling" => 2, "orm" => 1)
+      end
+    end
+
+    it "lets a waiting full set remove what is stored and it leaves out" do
+      repository.notify("features", [ling, orm], "streaming")
+      seed([ling, tofu])
+      store.send(:check_for_updates)
+      waiting.shift.call
+      expect(stored_versions).to eq("ling" => 1, "orm" => 1)
+      expect(repository.feature("tofu_key")).not_to be_exists
+    end
+  end
 end

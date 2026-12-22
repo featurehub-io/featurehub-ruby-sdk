@@ -200,10 +200,9 @@ module FeatureHub
       # would remove a feature that has just been added.
       def refreshed?
         revision = @repository.settled_revision
-        return false if revision.nil?
-
         features, sha, remembered = @mutex.synchronize { read_for_refresh if connected? }
         return true if features.nil?
+        return false if revision.nil?
 
         @logger&.debug("[featurehubsdk] loading #{features.size} feature(s) from #{name}")
         delivered = merge_features(@unwritten, features)
