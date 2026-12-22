@@ -678,4 +678,120 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
       expect(repository.feature("tofu_key")).not_to be_exists
     end
   end
+
+  # feature-store.yaml conformance: redis-removal-given-up
+  describe "a removal that could not be written" do
+    let(:repository) { config.repository }
+    let(:ling2) { feature("ling", 2, "always wonder") }
+    let(:outage) { { on: false } }
+
+    before do
+      seed([ling, orm])
+      store
+      repository.notify("features", [ling, orm], "streaming")
+      allow(store).to receive(:exchange).and_wrap_original do |original, &block|
+        outage[:on] ? false : original.call(&block)
+      end
+    end
+
+    def while_down
+      outage[:on] = true
+      yield
+      outage[:on] = false
+    end
+
+    { "a deletion" => ["delete_feature", ->(_ling, orm) { orm }],
+      "a full set" => ["features", ->(ling, _orm) { [ling] }] }.each do |what, (status, data)|
+      it "does not come back at a refresh, and is made by the next write: #{what}" do
+        while_down { repository.notify(status, data.call(ling, orm), "streaming") }
+        seed([ling2, orm])
+        2.times { store.send(:check_for_updates) }
+        aggregate_failures do
+          expect(repository.feature("orm_key")).not_to be_exists
+          expect(repository.feature("ling_key").version).to eq(2)
+          expect(stored).to eq([ling2, orm]) # a refresh only reads
+        end
+
+        repository.notify("feature", tofu, "streaming")
+        expect(stored_versions).to eq("ling" => 2, "tofu" => 1)
+      end
+    end
+
+    it "keeps a newer version that another process has stored since" do
+      while_down { repository.notify("delete_feature", orm, "streaming") }
+      seed([ling, feature("orm", 2)])
+      store.send(:check_for_updates)
+      expect(repository.feature("orm_key").version).to eq(2)
+      repository.notify("feature", tofu, "streaming")
+      expect(stored_versions).to eq("ling" => 1, "orm" => 2, "tofu" => 1)
+    end
+
+    it "keeps the feature if FeatureHub sends it again" do
+      while_down { repository.notify("delete_feature", orm, "streaming") }
+      repository.notify("feature", orm, "streaming")
+      expect(repository.feature("orm_key")).to be_exists
+      expect(stored_versions).to eq("ling" => 1, "orm" => 1)
+    end
+
+    it "is forgotten once a write succeeds" do
+      while_down { repository.notify("delete_feature", orm, "streaming") }
+      repository.notify("feature", tofu, "streaming")
+      seed([ling, orm, tofu])
+      store.send(:check_for_updates)
+      expect(repository.feature("orm_key")).to be_exists
+    end
+
+    it "covers the version that its last attempt found" do
+      store.instance_variable_set(:@retry_update_count, 1)
+      orm2 = feature("orm", 2)
+      seed([ling, orm2])
+      before_next_commit { seed([ling2, orm2]) }
+      repository.notify("delete_feature", orm, "streaming")
+      store.send(:check_for_updates)
+      expect(repository.feature("ling_key").version).to eq(2)
+      expect(repository.feature("orm_key")).not_to be_exists
+    end
+  end
+
+  it "writes what is left when a deletion finds nothing stored" do
+    store.process_updates([ling, orm], "streaming")
+    client.flushdb
+    store.delete_feature(orm, "streaming")
+    expect(stored).to eq([ling])
+  end
+
+  it "restores a loaded set along with an update that could not be written" do
+    seed([ling])
+    store
+    allow(store).to receive(:exchange).and_return(false)
+    store.process_update(orm, "streaming")
+    allow(store).to receive(:exchange).and_call_original
+    client.flushdb
+    store.process_update(tofu, "streaming")
+    expect(stored_versions).to eq("ling" => 1, "orm" => 1, "tofu" => 1)
+  end
+
+  # feature-store.yaml conformance: redis-single-update-first
+  it "loads the stored set soon after a single update that came first, without waiting for the timer" do
+    seed([ling, orm])
+    repository = config.repository
+    interrupted = false
+    allow(repository).to receive(:notify_unless_changed).and_wrap_original do |original, *args|
+      unless interrupted
+        interrupted = true
+        repository.notify("feature", tofu, "streaming")
+      end
+      original.call(*args)
+    end
+    new_store(config, options.merge(retry_update_count: 1))
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+    sleep 0.01 until repository.feature("ling_key").exists? ||
+                     Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+    aggregate_failures do
+      expect(repository.feature("ling_key")).to be_exists
+      expect(repository.feature("orm_key")).to be_exists
+      expect(repository.feature("tofu_key")).to be_exists
+      expect(stored_versions).to eq("ling" => 1, "orm" => 1, "tofu" => 1)
+    end
+  end
 end

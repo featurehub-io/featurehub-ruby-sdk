@@ -31,11 +31,16 @@ module FeatureHub
         @last_sha = nil
         # What this process last read or wrote, nil if nothing: a full set's missing features are judged against it
         @last_features = nil
-        # FeatureHub's features, whether written or not, to restore a store that was emptied; nil until a full set
+        # The features this process has, whether written or not, to restore a store that was emptied; nil until there
+        # is a full set, from FeatureHub or the store
         @known_features = nil
         # FeatureHub's features that could not be written: a refresh must not take them from the repository
         @unwritten = []
+        # Features that could not be removed, as last seen: a stored copy that is no newer counts as not there
+        @unremoved = []
         @remembered = 0
+        # Whether the repository has had a full set, from FeatureHub or this store
+        @full_set = false
         @mutex = Mutex.new
         @closing = Concurrent::Event.new
         @connected = false
@@ -71,6 +76,7 @@ module FeatureHub
       def process_update(feature, source)
         follow(source) do
           @known_features &&= merge_features(@known_features, [feature])
+          @unremoved = without(@unremoved, [feature["id"]])
 
           write([feature]) { [] }
         end
@@ -78,11 +84,13 @@ module FeatureHub
 
       def delete_feature(feature, source)
         follow(source) do
+          seen = merge_features(@known_features || [], @last_features || [])
+          seen = seen.select { |f| matching_ids(seen, feature).include?(f["id"]) }
+          seen = merge_features(seen, [feature]) if feature["id"]
           @known_features &&= without(@known_features, matching_ids(@known_features, feature))
-
           @unwritten = without(@unwritten, matching_ids(@unwritten, feature))
 
-          write([]) { |stored| matching_ids(stored, feature) }
+          write([], seen) { |stored| matching_ids(stored, feature) }
         end
       end
 
@@ -162,6 +170,8 @@ module FeatureHub
           attempt += 1
         end
         @logger&.debug("[featurehubsdk] #{name} is not read while features are changing; trying again later")
+        # a process that has had no full set is waiting for these, so it cannot be left to the timer
+        Concurrent::ScheduledTask.execute(@backoff_timeout / 1000.0) { check_for_updates } unless @full_set
       rescue StandardError => e
         @logger&.error("[featurehubsdk] unable to read features from #{name}: #{e.message}")
       end
@@ -187,13 +197,16 @@ module FeatureHub
       end
 
       def write_full_set(features)
-        removed = ids_of(@last_features || []) - ids_of(features)
+        removed = without(@last_features || [], ids_of(features))
+        removed_ids = ids_of(removed)
         # as in the repository, an older version does not replace a newer one
         known = ids_and_features(@known_features || [])
         @known_features = features.map { |f| [f, known[f["id"]]].compact.max_by { |v| version_of(v) } }
 
+        @full_set = true
         @unwritten = []
-        write(features) { removed }
+        @unremoved = without(@unremoved, ids_of(features))
+        write(features, removed) { removed_ids }
       end
 
       # Returns false if the repository was updated meanwhile. What was read may then be older than what it holds, and
@@ -205,17 +218,28 @@ module FeatureHub
         return false if revision.nil?
 
         @logger&.debug("[featurehubsdk] loading #{features.size} feature(s) from #{name}")
-        delivered = merge_features(@unwritten, features)
+        delivered = @mutex.synchronize { with_given_up(features) }
         return false unless @repository.notify_unless_changed(revision, delivered, self.class::SOURCE)
 
+        @full_set = true
         @mutex.synchronize do
           # if there has been a write since, the next refresh reads again
           next unless remembered == @remembered
 
           remember(features, sha)
-          @known_features &&= merge_features(@known_features, @unwritten)
+          @known_features = with_given_up(features)
         end
         true
+      end
+
+      # The stored features as they would be if no write had been given up
+      def with_given_up(stored)
+        merge_features(without_unremoved(stored), @unwritten)
+      end
+
+      def without_unremoved(stored)
+        versions = @unremoved.to_h { |f| [f["id"], version_of(f)] }
+        stored.reject { |f| versions.key?(f["id"]) && version_of(f) <= versions[f["id"]] }
       end
 
       def read_for_refresh
@@ -234,14 +258,21 @@ module FeatureHub
 
       # Merges the incoming features into the stored ones, without those whose ids the block returns, given the
       # stored features. If another process writes in between, or there is an error, starts again from a new read.
-      def write(incoming, &)
+      # If it gives up, what was not written is remembered, and so is what was not removed: the removed features, and
+      # any newer copies of them that it found.
+      def write(incoming, removed = [])
+        removing = lambda do |stored|
+          ids = yield(stored)
+          removed = merge_features(removed, stored.select { |f| ids.include?(f["id"]) })
+          ids
+        end
         error = nil
         attempt = 0
         while attempt < @retry_update_count
           return if attempt.positive? && @closing.wait(@backoff_timeout / 1000.0)
 
           begin
-            return if attempt_write(incoming, &)
+            return if attempt_write(incoming, &removing)
           rescue StandardError => e
             error = e
             break if permanent?(e)
@@ -250,6 +281,7 @@ module FeatureHub
         end
 
         @unwritten = merge_features(@unwritten, incoming)
+        @unremoved = merge_features(@unremoved, removed)
         attempts = error && permanent?(error) ? "" : " after #{@retry_update_count} attempts"
         @logger&.error("[featurehubsdk] failed to update #{name}#{attempts}#{": #{error.message}" if error}")
       end
@@ -259,12 +291,13 @@ module FeatureHub
         done = exchange do |stored, stored_sha|
           # if nothing is stored, a lone feature must not be taken for the full set
           base = stored || base_when_empty
-          features = base && merge_features(without(base, yield(base)), incoming)
+          features = base && merge_features(without(without_unremoved(base), yield(base)), incoming)
           features unless stored && stored_sha == sha_of(features)
         end
         if done && features
           sha = sha_of(features)
           @unwritten = without(@unwritten, ids_of(features))
+          @unremoved = []
           # if the repository does not have something merged from another process, the next refresh must give it that
           remember(features, sha_of(@repository.extract_feature_state) == sha ? sha : nil)
         end

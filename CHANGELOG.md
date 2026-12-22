@@ -30,6 +30,9 @@ stores) were never told of it.
 refresh now does, and cannot undo an update from FeatureHub that arrives at the same time.
 - the Redis and Memcache stores write only FeatureHub's features, not those of a local YAML file. If FeatureHub's
 features arrive before a store is created or has read what is stored, they are written over the stored ones.
+- fix: if the Redis and Memcache stores could not remove a deleted feature, their next refresh could bring it back. It
+now stays deleted, and the next write removes it.
+- fix: a process whose first update was a single feature could wait for `refresh_timeout` to load the stored features.
 - very small and very large numbers in the `x-featurehub` header are written as JavaScript writes them.
 
 Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0), so
