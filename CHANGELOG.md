@@ -93,6 +93,8 @@ removes those it does not have. With several API keys, their features are one se
 given them in one call.
 - fix: a feature that was deleted and made again with the same key kept its old value until its version passed the old
 one's, if both happened between two updates.
+- fix: a change of only a feature's lock was ignored if its version was the same.
+- fix: a late delete of a feature removed another that had been made again with the same key.
 - fix: a raw update listener that raised an error kept the update from those registered after it.
 - fix: polling could keep the features of the previous context, or keep a response it could not read, as it sent their
 ETag again.

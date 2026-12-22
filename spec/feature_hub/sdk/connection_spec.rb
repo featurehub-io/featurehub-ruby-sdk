@@ -226,6 +226,49 @@ RSpec.describe "connecting to FeatureHub" do
       allow(service).to receive(:now) { clock[:at] }
     end
 
+    # conformance: ready-after-timeout
+    it "becomes ready when a feature is asked for, once the interval after a failed first request has passed" do
+      status[:is] = 503
+      config.init
+      status[:is] = 200
+      expect([config.value("shop", "tofu"), requests.size]).to eq(["tofu", 1])
+      clock[:at] += 30
+      expect([config.value("shop", "tofu"), config.repository.ready?, requests.size]).to eq(["ling", true, 2])
+    end
+
+    context "with a server-evaluated key" do
+      let(:key) { "omuco/isaan/ling" }
+
+      # conformance: passive-asks-again
+      it "asks again for a context whose features could not be fetched, once the interval has passed" do
+        service
+        context = config.new_context.user_key("ling").build
+        status[:is] = 503
+        context.user_key("orm").build
+        status[:is] = 200
+        value[:is] = "orm"
+        expect([context.string("shop"), requests.size]).to eq(["ling", 2])
+        clock[:at] += 30
+        expect([context.string("not held"), requests.size, config.repository.ready?]).to eq([nil, 3, true])
+        expect([context.string("shop"), requests.size]).to eq(["orm", 3])
+      end
+    end
+
+    # conformance: failed-refresh
+    it "uses the features held if an application's own edge service cannot refresh them" do
+      failing = Class.new(FeatureHub::Sdk::EdgeService) { def refresh_if_stale = raise("Fwend") }
+      %w[omuco/isaan/ling*orm omuco/isaan/ling].each do |key|
+        logger = double(debug: nil, error: nil)
+        own = FeatureHub::Sdk::FeatureHubConfig.new("http://localhost", [key], nil, ->(*args) { failing.new(*args) },
+                                                    logger)
+        own.init.repository.notify("features", [{ "key" => "shop", "id" => "1", "version" => 1, "type" => "STRING",
+                                                  "value" => "ling" }])
+        expect([own.value("shop"), own.feature("shop").string, own.new_context.build.string("shop")])
+          .to eq(%w[ling ling ling])
+        expect(logger).to have_received(:error).with(/unable to refresh the features: Fwend/).exactly(3).times
+      end
+    end
+
     # conformance: passive
     it "fetches only when a feature is asked for and the interval has passed" do
       config.init

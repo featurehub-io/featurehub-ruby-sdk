@@ -214,8 +214,10 @@ module FeatureHub
 
       def delete_feature(data)
         feat = @features[data["key"].to_sym]
+        # a late delete of the old feature must not remove one that was made again with its key
+        return if feat.nil? || made_again?(feat.feature_state, data)
 
-        feat&.update_feature_state(nil)
+        feat.update_feature_state(nil)
       end
 
       def make_feature_holder(key)
@@ -237,7 +239,7 @@ module FeatureHub
       def update_features(data, only_source, from_feature_hub)
         one_for_each_key(data, from_feature_hub).each do |feature|
           update_feature(feature) do |holder|
-            only_source || (from_feature_hub && made_again?(feature, holder))
+            only_source || (from_feature_hub && made_again?(feature, holder.feature_state))
           end
         end
 
@@ -312,18 +314,18 @@ module FeatureHub
       end
 
       # A feature keeps its id, so this one has the key of one that was deleted, and its versions started again
-      def made_again?(feature_state, holder)
+      def made_again?(feature_state, other)
         id = feature_state["id"]
-        !id.nil? && !holder.id.nil? && id != holder.id
+        !id.nil? && !other["id"].nil? && id != other["id"]
       end
 
       # A server-evaluated feature changes value, but not version, with the context; and a store's feature can have
-      # the same version as FeatureHub's.
+      # the same version as FeatureHub's, but another lock, say.
       def replaces?(feature_state, holder)
         return feature_state["version"] > holder.version if feature_state["version"] != holder.version
 
         held = holder.feature_state
-        %w[value v id type].any? { |field| feature_state[field] != held[field] }
+        %w[value v l id type].any? { |field| feature_state[field] != held[field] }
       end
     end
   end

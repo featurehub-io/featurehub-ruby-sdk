@@ -433,6 +433,25 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       end
     end
 
+    # featurehub-protocol.yaml conformance: late-delete
+    it "is not removed by a late delete of the old one, which is still passed on" do
+      listener = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener, process_updates: nil)
+      expect(listener).to receive(:delete_feature).with(hash_including("id" => "1"), "streaming")
+      allow(Concurrent::Future).to receive(:execute) { |&block| block.call }
+      repo.register_raw_update_listener(listener)
+      repo.notify("features", [ling_orm("2", 1, "always wonder")], "streaming")
+      repo.notify("delete_feature", ling_orm("1", 8, nil), "streaming")
+      expect(repo.feature("ling-orm").string).to eq("always wonder")
+    end
+
+    it "is removed by a delete with its id, or if either has no id" do
+      [%w[2 2], ["2", nil], [nil, "2"]].each do |held, deleted|
+        repo.notify("features", [ling_orm(held, 1, "always wonder")], "streaming")
+        repo.notify("delete_feature", ling_orm(deleted, 1, nil).compact, "streaming")
+        expect(repo.feature("ling-orm")).not_to be_exists
+      end
+    end
+
     it "is the last in a store's set" do
       repo.notify("features", [ling_orm("1", 7, "keep silent"), ling_orm("2", 1, "always wonder")], "redis-store")
       expect(repo.feature("ling-orm").string).to eq("always wonder")
@@ -444,6 +463,19 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
         expect(value_after("features", [ling_orm("2", 1, "always wonder")], source)).to eq("keep silent")
       end
     end
+  end
+
+  # featurehub-protocol.yaml conformance: lock-only-change
+  it "takes a change of only the lock, at the same version" do
+    repo = described_class.new
+    orm = { "id" => "1", "key" => "orm", "version" => 3, "type" => "STRING", "value" => "tofu", "l" => false }
+    repo.notify("features", [orm], "streaming")
+    repo.notify("features", [orm.merge("l" => true)], "polling")
+    expect(repo.feature("orm")).to be_locked
+    repo.notify("feature", orm, "redis-store")
+    expect(repo.feature("orm")).not_to be_locked
+    repo.notify("feature", orm.merge("l" => true, "version" => 2), "streaming")
+    expect(repo.feature("orm")).not_to be_locked
   end
 
   it "gives an update to the other raw listeners if one fails" do

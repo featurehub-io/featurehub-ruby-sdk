@@ -25,9 +25,11 @@ module FeatureHub
       # Called when a feature is asked for: only passive polling does anything
       def refresh_if_stale; end
 
-      # An application's own edge service need not be one of these
-      def self.refresh(edge)
+      # An application's own edge service need not be one of these. If it fails, the features held are used.
+      def self.refresh(edge, logger = nil)
         edge.refresh_if_stale if edge.respond_to?(:refresh_if_stale)
+      rescue StandardError => e
+        logger&.error("[featurehubsdk] unable to refresh the features: #{e.message}")
       end
     end
 
@@ -127,12 +129,12 @@ module FeatureHub
       end
 
       def feature(key, attrs = nil)
-        EdgeService.refresh(@edge_service)
+        EdgeService.refresh(@edge_service, @logger)
         @repository.feature(key, attrs)
       end
 
       def value(key, default_value = nil, attrs = nil)
-        EdgeService.refresh(@edge_service)
+        EdgeService.refresh(@edge_service, @logger)
         @repository.value(key, default_value, attrs)
       end
 
@@ -217,9 +219,9 @@ module FeatureHub
         edge_service = @closed ? nil : @edge_service
 
         if @client_evaluated
-          ClientEvalFeatureContext.new(@repository, edge_service)
+          ClientEvalFeatureContext.new(@repository, edge_service, @logger)
         else
-          ServerEvalFeatureContext.new(@repository, edge_service)
+          ServerEvalFeatureContext.new(@repository, edge_service, @logger)
         end
       end
 

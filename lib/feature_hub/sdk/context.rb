@@ -171,10 +171,11 @@ module FeatureHub
 
     # represents the strategies being evaluated locally
     class ClientEvalFeatureContext < ClientContext
-      def initialize(repo, edge)
+      def initialize(repo, edge, logger = nil)
         super(repo)
 
         @edge = edge
+        @logger = logger
       end
 
       def build
@@ -187,17 +188,18 @@ module FeatureHub
       end
 
       def feature(key)
-        EdgeService.refresh(@edge)
+        EdgeService.refresh(@edge, @logger)
         super
       end
     end
 
     # context used when evaluating server side
     class ServerEvalFeatureContext < ClientContext
-      def initialize(repo, edge)
+      def initialize(repo, edge, logger = nil)
         super(repo)
 
         @edge = edge
+        @logger = logger
         @old_header = nil
       end
 
@@ -220,7 +222,7 @@ module FeatureHub
       end
 
       def feature(key)
-        EdgeService.refresh(@edge)
+        EdgeService.refresh(@edge, @logger)
         super
       end
 

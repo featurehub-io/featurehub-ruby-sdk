@@ -345,13 +345,13 @@ module FeatureHub
     class ServerEvalFeatureContext < ClientContext
       @edge: EdgeService
 
-      def initialize: (repository: InternalFeatureRepository, edge: EdgeService) -> void
+      def initialize: (InternalFeatureRepository repository, EdgeService? edge, ?untyped logger) -> void
     end
 
     class ClientEvalFeatureContext < ClientContext
       @edge: EdgeService
 
-      def initialize: (repository: InternalFeatureRepository, edge: EdgeService) -> void
+      def initialize: (InternalFeatureRepository repository, EdgeService? edge, ?untyped logger) -> void
     end
 
     class FeatureHubConfig

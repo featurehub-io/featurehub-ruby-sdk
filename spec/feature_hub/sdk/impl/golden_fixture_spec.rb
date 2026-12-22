@@ -63,6 +63,32 @@ RSpec.describe "rollout strategies conformance" do
     end
   end
 
+  # matchers.mixed_regex_vectors
+  [["a++", "orm", true], ["(", "orm", true], ["[z-a]", "ling", false]].each do |invalid, supplied, result|
+    it "finds ^orm$ or the invalid #{invalid} in #{supplied}: #{result}, in either order" do
+      [[invalid, "^orm$"], ["^orm$", invalid]].each do |values|
+        strategy = { "id" => "orm", "value" => "x",
+                     "attributes" => [{ "conditional" => "REGEX", "fieldName" => "f", "type" => "STRING",
+                                        "values" => values }] }
+        expect(evaluate([strategy], { "f" => [supplied] }, "isaan").first).to be(result)
+      end
+    end
+  end
+
+  # matchers.mixed_ip_vectors
+  [["EQUALS", "2001:db8::/32", "10.1.1.1", true], ["INCLUDES", "10.0.0.0/33", "10.1.1.1", true],
+   ["EQUALS", "2001:db8::/32", "8.8.8.8", false], ["NOT_EQUALS", "2001:db8::/32", "8.8.8.8", false],
+   ["EXCLUDES", "10.0.0.0/33", "8.8.8.8", false]].each do |conditional, invalid, supplied, result|
+    it "evaluates #{supplied} #{conditional} 10.0.0.0/8 and the invalid #{invalid} as #{result}, in either order" do
+      [[invalid, "10.0.0.0/8"], ["10.0.0.0/8", invalid]].each do |values|
+        strategy = { "id" => "orm", "value" => "x",
+                     "attributes" => [{ "conditional" => conditional, "fieldName" => "ip", "type" => "IP_ADDRESS",
+                                        "values" => values }] }
+        expect(evaluate([strategy], { "ip" => [supplied] }, "isaan").first).to be(result)
+      end
+    end
+  end
+
   # matchers.invalid_date_vectors
   it "takes only real dates and times" do
     aggregate_failures do
