@@ -20,7 +20,7 @@ require 'featurehub-sdk'
 
 ## Options to get feature updates
 
-There are 2 ways to request feature updates via this SDK:
+There are 3 ways to request feature updates via this SDK:
 
 - **SSE (Server Sent Events) realtime updates**
 
@@ -28,9 +28,13 @@ There are 2 ways to request feature updates via this SDK:
 
 - **Polling client (GET request)**
 
-  Requests updates at a configurable interval (0 = once only). Useful for short-lived processes such as CLI tools or batch jobs.
+  Requests updates at a configurable interval (0 = once only). Useful for short-lived processes such as CLI tools or batch jobs. A server-evaluated API key needs polling, active or passive.
 
-Both options use `concurrent-ruby` to keep the connection open and update state in the background.
+- **Passive polling client (GET request)**
+
+  Requests updates only when a feature is asked for and the interval has passed since the last request. Useful for applications that are often idle, or where background threads are a problem.
+
+Streaming and active polling run in the background. With passive polling, the call that asks for the feature waits for the request.
 
 ## Quick start
 
@@ -83,9 +87,51 @@ To use the polling client instead of SSE:
 
 ```ruby
 config.use_polling_edge_service(30)
-# OR — reads FEATUREHUB_POLL_INTERVAL env var, defaults to 30 seconds
+# OR — reads FEATUREHUB_CONNECT_INTERVAL env var, defaults to 30 seconds
 config.use_polling_edge_service
 ```
+
+To poll only when a feature is asked for, at most every 30 seconds (it has to be 0 or at least 5):
+
+```ruby
+config.use_passive_polling_edge_service(30)
+```
+
+Only features asked for through a context, `config.feature` or `config.value` cause a request, not those from `config.repository` or a feature you have kept. If FeatureHub is slow, the call waits for up to `FEATUREHUB_POLLING_REQ_TIMEOUT`; if the request fails, the features stay as they were until the interval has passed again.
+
+`config.use_streaming_edge_service` streams, whatever the environment variables say.
+
+#### Environment variables
+
+These apply where the code does not say otherwise. A duration is a number and a unit (`ms`, `s`, `m` or `h`), such as `30s`, `500ms` or `1.5m`.
+
+| Variable | Meaning |
+|---|---|
+| `FEATUREHUB_EDGE_URL` | The Edge URL |
+| `FEATUREHUB_CLIENT_API_KEY` | A client-evaluated API key |
+| `FEATUREHUB_SERVER_API_KEY` | A server-evaluated API key, used if there is no client-evaluated one |
+| `FEATUREHUB_CONNECT_TYPE` | `streaming`, `active` (polling) or `passive` (polling). Without it, the SDK polls if there is an interval, and otherwise streams |
+| `FEATUREHUB_CONNECT_INTERVAL` | The polling interval: `0` to poll once, or at least `5s`. `active` and `passive` need it |
+| `FEATUREHUB_POLLING_REQ_TIMEOUT` | How long a poll may take. Default `12s` |
+| `FEATUREHUB_SSE_CONNECT_TIMEOUT` | How long connecting a stream may take. Default `10s` |
+| `FEATUREHUB_SSE_READ_TIMEOUT` | How long a stream may be silent before it is reconnected. Default `5m`; if you set it, use more than that |
+| `FEATUREHUB_SSE_INITIAL_RETRY_DELAY` | The wait before a stream is first reconnected. Default `1s` |
+| `FEATUREHUB_SSE_MAX_RETRY_DELAY` | The longest wait. Default `30s` |
+| `FEATUREHUB_SSE_BACKOFF_MULTIPLIER` | How much the wait grows after each failure. Default `2` |
+
+A `FEATUREHUB_CONNECT_TYPE` or `FEATUREHUB_CONNECT_INTERVAL` that is not valid raises an `ArgumentError` when the config connects. The others are logged and ignored.
+
+`FEATUREHUB_POLL_INTERVAL`, `FEATUREHUB_POLLING_INTERVAL` (both in seconds, without a unit) and `FEATUREHUB_POLL_HTTP_TIMEOUT` still work, but are deprecated. The intervals are ignored if either `FEATUREHUB_CONNECT_` variable is set.
+
+#### Extra headers
+
+To send headers of your own with every request to FeatureHub, such as for an API gateway, set them before `init`:
+
+```ruby
+config.extra_headers = { "X-Gateway-Key" => ENV.fetch("GATEWAY_KEY") }
+```
+
+`x-featurehub`, `If-None-Match` and `Last-Event-ID` belong to the SDK, and are left out.
 
 ### 3. Check readiness and request feature state
 
@@ -111,7 +157,7 @@ end
 
 ### With a context (rollout strategies)
 
-Build a context with the attributes you want to use for strategy evaluation, then call `build` to push them to the server (server-evaluated keys) or trigger a poll (client-evaluated keys):
+Build a context with the attributes you want to use for strategy evaluation, then call `build` to push them to the server (server-evaluated keys, which need polling: with streaming, `build` raises an `ArgumentError`) or trigger a poll (client-evaluated keys):
 
 ```ruby
 ctx = config.new_context
@@ -433,6 +479,26 @@ Callbacks are dispatched asynchronously via `Concurrent::Future`. The `source` p
 
 All listeners are closed automatically when `config.close` or `repository.close` is called.
 
+## Changing features
+
+For tests and tools, a feature's value or lock can be changed in FeatureHub. The API key's service account needs permission to change the value, lock or unlock:
+
+```ruby
+updater = config.feature_updater # or FeatureHub::Sdk::FeatureUpdater.new(edge_url, api_key)
+
+updater.update("BANNER_TEXT", value: "Summer sale")
+updater.update("CHECKOUT_OPTIONS", value: { "gift_wrap" => true }) # a JSON feature
+updater.update("BANNER_TEXT", value: "Winter sale", lock: false)   # unlock it and change it
+updater.update("BANNER_TEXT", lock: true)
+result = updater.update("BANNER_TEXT", clear: true)                # leave it without a value
+
+result.success? # true if it was changed, or was like that already
+result.outcome  # :applied, :unchanged, :invalid, :forbidden, :not_found, :not_possible, :unavailable or :failed
+result.status   # the HTTP status, nil if there was no response
+```
+
+A failure is not raised or tried again. If the outcome is `:unavailable`, `result.retry_after` can say how many seconds to wait. The change does not appear in this process at once: it arrives as any other update does.
+
 ## Using inside popular web servers
 
 Most popular web servers fork processes to handle traffic. Forking kills the Edge connection but preserves the cached repository. Call `force_new_edge_service.poll` in your framework's post-fork hook to create a new connection and start it:
@@ -499,6 +565,19 @@ It is recommended to include the repository's ready state in your health/readine
 ```ruby
 config.repository.ready?
 ```
+
+There are two reasons why FeatureHub will send no more updates. The features the repository has can still be used:
+
+```ruby
+config.connection_failed?  # FeatureHub rejected the connection, such as for an invalid API key
+config.environment_stale?  # FeatureHub will not update this environment's features again
+
+config.add_connection_listener do |event| # :connection_failed or :environment_stale
+  Rails.logger.error("no more feature updates: #{event}")
+end
+```
+
+A listener is called once for each, or at once if it has already happened. `config.force_new_edge_service.poll` starts again with a new connection.
 
 ## Examples
 

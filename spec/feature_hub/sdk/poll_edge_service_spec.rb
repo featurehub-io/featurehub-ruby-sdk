@@ -103,6 +103,7 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
         expect(resp).to receive(:headers).and_return({})
         expect(resp).to receive(:body).and_return("[]")
         expect(repo).to receive(:notify).with("features", [], "polling")
+        expect(repo).to receive(:mark_environment_stale)
         expect(timer).to receive(:shutdown)
 
         poller.poll

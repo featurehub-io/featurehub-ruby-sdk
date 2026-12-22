@@ -41,6 +41,13 @@ RSpec.describe FeatureHub::Sdk::ContextHeader do
              "userkey=lingling%20kwong")
   end
 
+  it "takes bytes that are not marked as text, as in a Rack header, to be UTF-8" do
+    header = described_class.x_featurehub_header({ name: ["หลิงหลิง".b, "鄺玲玲"], "\xE0".b => ["orm".encode("UTF-16LE")],
+                                                   ascii: [(+"หลิง").force_encoding("US-ASCII")] })
+    expect(header).to eq("%E0=orm,ascii=#{described_class.encode_uri_component("หลิง")}," \
+                         "name=#{described_class.encode_uri_component("หลิงหลิง,鄺玲玲")}")
+  end
+
   it "formats values as JavaScript's String() does" do
     expect(described_class.wire_value(Time.utc(2026, 11, 17, 2, 47, 28.9r))).to eq("2026-11-17T02:47:28Z")
     expect(described_class.wire_value(Float::NAN)).to eq("NaN")

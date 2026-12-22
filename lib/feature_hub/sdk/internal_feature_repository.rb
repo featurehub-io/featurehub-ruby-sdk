@@ -27,6 +27,20 @@ module FeatureHub
       end
 
       def notify(status, data, source = "unknown"); end
+
+      def connection_failed?
+        false
+      end
+
+      def environment_stale?
+        false
+      end
+
+      def mark_environment_stale; end
+
+      def new_connection; end
+
+      def add_connection_listener(listener = nil, &); end
     end
   end
 end

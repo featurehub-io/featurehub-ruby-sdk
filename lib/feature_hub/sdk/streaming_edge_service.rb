@@ -9,13 +9,13 @@ module FeatureHub
     class StreamingEdgeService < FeatureHub::Sdk::EdgeService
       attr_reader :sse_client, :url, :stopped
 
-      def initialize(repository, api_keys, edge_url, logger = nil)
+      def initialize(repository, api_keys, edge_url, logger = nil, headers: {})
         super(repository, api_keys, edge_url, logger)
 
         @url = "#{edge_url}features/#{api_keys[0]}"
         @sse_client = nil
         @stopped = false
-        @context = nil
+        @extra_headers = ExtraHeaders.clean(headers)
       end
 
       def closed
@@ -34,6 +34,18 @@ module FeatureHub
         close_connection
       end
 
+      # FeatureHub would evaluate the features without the context, and give the wrong values
+      def check_context(header)
+        return if header.nil? || header.empty?
+
+        raise ArgumentError, "a server-evaluated API key cannot be given a context when streaming: use polling " \
+                             "(use_polling_edge_service), or a client-evaluated key"
+      end
+
+      def context_change(new_header)
+        check_context(new_header)
+      end
+
       private
 
       def close_connection
@@ -47,23 +59,30 @@ module FeatureHub
         close_connection
       end
 
-      def context_change(new_header)
-        return if new_header == @context
-
-        @context = new_header
-        close
-        poll
-      end
-
       def start_streaming
         @logger&.debug("streaming from #{@url}")
-        @sse_client = SSE::Client.new(@url) do |client|
+        settings = ConnectionSettings.new(@logger)
+        options = settings.sse_options
+        options[:headers] = @extra_headers unless @extra_headers.empty?
+        backoff = settings.sse_backoff
+        @sse_client = SSE::Client.new(@url, **options) do |client|
+          use_backoff(client, backoff) if backoff
           client.on_event { |event| process_event(event) }
           client.on_error { |error| process_error(error) }
         end
 
         # the client runs in its own thread, so it can be told to stop before new() returns it
         close_connection if @stopped
+      end
+
+      # SSE::Client has no option for these
+      def use_backoff(client, backoff)
+        if client.instance_variable_defined?(:@backoff)
+          client.instance_variable_set(:@backoff, backoff)
+        else
+          @logger&.warn("[featurehubsdk] this version of ld-eventsource ignores FEATUREHUB_SSE_MAX_RETRY_DELAY " \
+                        "or FEATUREHUB_SSE_BACKOFF_MULTIPLIER")
+        end
       end
 
       def process_event(event)
@@ -94,8 +113,8 @@ module FeatureHub
       def process_config(json_data)
         return unless json_data.is_a?(Hash) && json_data.key?("edge.stale")
 
-        @logger&.warn("featurehub: the environment is stale, so its features will not be updated again")
         stop
+        @repository.mark_environment_stale
       end
     end
   end

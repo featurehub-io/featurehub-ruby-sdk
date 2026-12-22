@@ -1,0 +1,321 @@
+# frozen_string_literal: true
+
+require_relative "../../support/environment"
+require_relative "../../support/fake_edge"
+
+# A config connected to an HTTP server
+RSpec.describe "connecting to FeatureHub" do
+  include EnvironmentHelper
+
+  let(:key) { "omuco/isaan/ling*orm" }
+  let(:value) { { is: "ling" } }
+  let(:status) { { is: 200 } }
+  let(:edge) do
+    FakeEdge.new do |request|
+      if request.target.include?("?apiKey")
+        [status[:is], { "etag" => "\"tofu\"" }, body]
+      else
+        request.stream("event: features\nid: 1\ndata: #{JSON.generate(features)}\n\n")
+        sleep(0.3)
+      end
+    end
+  end
+  let(:config) { FeatureHub::Sdk::FeatureHubConfig.new(edge.url, [key]) }
+  let(:requests) { edge.requests }
+
+  after do
+    config.close
+    edge.close
+  end
+
+  def features
+    [{ "id" => "1", "key" => "shop", "version" => 1, "type" => "STRING", "value" => value[:is], "l" => false }]
+  end
+
+  def body
+    JSON.generate([{ "id" => "isaan", "features" => features }])
+  end
+
+  def wait_until
+    100.times do
+      return if yield
+
+      sleep(0.02)
+    end
+    raise "it did not happen"
+  end
+
+  describe "the mode" do
+    def edge_class(vars = {})
+      with_env(vars) { config.get_or_create_edge_service.class }
+    end
+
+    it "streams by default, and polls if the environment says so" do
+      expect(edge_class).to eq(FeatureHub::Sdk::StreamingEdgeService)
+    end
+
+    { { "FEATUREHUB_CONNECT_TYPE" => "active", "FEATUREHUB_CONNECT_INTERVAL" => "7s" } => ["PollingEdgeService", 7],
+      { "FEATUREHUB_CONNECT_TYPE" => "passive", "FEATUREHUB_CONNECT_INTERVAL" => "1m" } =>
+        ["PassivePollingEdgeService", 60],
+      { "FEATUREHUB_CONNECT_INTERVAL" => "0" } => ["PollingEdgeService", 0],
+      { "FEATUREHUB_POLLING_INTERVAL" => "3" } => ["PollingEdgeService", 3] }.each do |vars, (name, interval)|
+      it "is #{name} every #{interval} seconds with #{vars}" do
+        with_env(vars) do
+          service = config.get_or_create_edge_service
+          expect(service.class.name).to end_with("::#{name}")
+          expect(service.interval).to eq(interval)
+        end
+      end
+    end
+
+    it "ignores the interval when streaming, even one that is not valid" do
+      vars = { "FEATUREHUB_CONNECT_TYPE" => "streaming", "FEATUREHUB_CONNECT_INTERVAL" => "3s" }
+      expect(edge_class(vars)).to eq(FeatureHub::Sdk::StreamingEdgeService)
+    end
+
+    it "needs an interval to poll" do
+      with_env("FEATUREHUB_CONNECT_TYPE" => "active") do
+        expect { config.init }.to raise_error(ArgumentError, /needs an interval/)
+      end
+      expect { config.use_passive_polling_edge_service }.to raise_error(ArgumentError, /needs an interval/)
+    end
+
+    it "is the one in code, with the interval from the environment if the code has none" do
+      with_env("FEATUREHUB_CONNECT_TYPE" => "streaming", "FEATUREHUB_CONNECT_INTERVAL" => "9s") do
+        config.use_passive_polling_edge_service
+        expect(config.get_or_create_edge_service.interval).to eq(9)
+        config.use_polling_edge_service(8)
+        expect(config.force_new_edge_service.interval).to eq(8)
+        config.use_polling_edge_service
+        expect(config.force_new_edge_service.interval).to eq(9)
+      end
+      with_env("FEATUREHUB_CONNECT_INTERVAL" => "9s") do
+        config.use_streaming_edge_service
+        expect(config.force_new_edge_service).to be_a(FeatureHub::Sdk::StreamingEdgeService)
+      end
+    end
+
+    it "keeps accepting any positive interval for polling, but not for passive polling" do
+      config.use_polling_edge_service("2")
+      expect(config.get_or_create_edge_service.interval).to eq(2)
+      expect { config.use_polling_edge_service(-1) }.to raise_error(ArgumentError)
+      expect { config.use_passive_polling_edge_service(4) }.to raise_error(ArgumentError)
+    end
+
+    it "uses the client-evaluated key if the environment has both" do
+      with_env("FEATUREHUB_EDGE_URL" => "http://kwong.example", "FEATUREHUB_CLIENT_API_KEY" => "ling*orm",
+               "FEATUREHUB_SERVER_API_KEY" => "chago") do
+        expect(FeatureHub::Sdk::FeatureHubConfig.new.api_keys).to eq(["ling*orm"])
+      end
+    end
+  end
+
+  # featurehub-protocol.yaml conformance: server-evaluated-streaming
+  describe "a server-evaluated key when streaming" do
+    let(:key) { "omuco/isaan/ling" }
+
+    it "refuses a context, however often it is built, and carries on without one" do
+      config.init
+      wait_until { config.repository.ready? }
+      context = config.new_context.user_key("orm")
+      2.times { expect { context.build }.to raise_error(ArgumentError, /use polling/) }
+      expect(config.repository).to be_ready
+      expect(config.new_context.build.string("shop")).to eq("ling")
+    end
+
+    it "is refused if streaming is asked for" do
+      expect { config.use_streaming_edge_service }.to raise_error(ArgumentError, /server-evaluated/)
+      with_env("FEATUREHUB_CONNECT_TYPE" => "streaming") do
+        expect { config.init }.to raise_error(ArgumentError, /server-evaluated/)
+      end
+    end
+
+    it "is sent with the context when polling, whatever its encoding" do
+      config.use_polling_edge_service(30)
+      config.new_context.user_key("กรณ์นภัส".b).build
+      expect(requests.last.headers["x-featurehub"]).to start_with("userkey=%E0%B8%81")
+      expect(config.repository).to be_ready
+    end
+  end
+
+  # polling-zero-interval
+  describe "an interval of 0" do
+    %i[use_polling_edge_service use_passive_polling_edge_service].each do |use|
+      it "polls once with #{use}" do
+        config.public_send(use, 0)
+        config.init
+        3.times { config.new_context.user_key("orm").build.string("shop") }
+        expect(requests.size).to eq(1)
+        expect(config).not_to be_connection_failed
+      end
+    end
+
+    context "with a server-evaluated key" do
+      let(:key) { "omuco/isaan/ling" }
+
+      it "still fetches the features of a new context" do
+        config.use_polling_edge_service(0)
+        config.init
+        config.new_context.user_key("orm").build
+        expect(requests.map { |r| r.headers["x-featurehub"] }).to eq([nil, "userkey=orm"])
+      end
+    end
+
+    it "can be changed while polling" do
+      config.use_polling_edge_service(30)
+      service = config.init.get_or_create_edge_service
+      service.update_interval(0)
+      service.poll
+      expect([service.active, requests.size]).to eq([false, 1])
+      service.update_interval(30)
+      expect([service.active, requests.size]).to eq([true, 2])
+    end
+  end
+
+  describe "passive polling" do
+    let(:clock) { { at: 100.0 } }
+    let(:service) { config.get_or_create_edge_service }
+
+    before do
+      config.use_passive_polling_edge_service(30)
+      allow(service).to receive(:now) { clock[:at] }
+    end
+
+    # conformance: passive
+    it "fetches only when a feature is asked for and the interval has passed" do
+      config.init
+      context = config.new_context.user_key("orm").build
+      value[:is] = "orm"
+      clock[:at] += 29
+      expect([context.string("shop"), config.feature("shop").string, config.value("shop")]).to eq(%w[ling] * 3)
+      expect(requests.size).to eq(1)
+      clock[:at] += 1
+      expect(context.string("shop")).to eq("orm")
+      expect(requests.size).to eq(2)
+      clock[:at] += 30
+      expect(config.value("shop")).to eq("orm")
+      expect(requests.map { |r| r.headers["if-none-match"] }).to eq([nil, "\"tofu\"", "\"tofu\""])
+    end
+
+    it "waits for the interval after a failure too, keeping its features" do
+      config.init
+      status[:is] = 503
+      clock[:at] += 30
+      3.times { expect(config.value("shop")).to eq("ling") }
+      expect(requests.size).to eq(2)
+    end
+
+    it "makes one request when many threads ask at once" do
+      Array.new(8) { Thread.new { config.value("shop") } }.each(&:join)
+      expect(requests.size).to eq(1)
+    end
+
+    it "stops for good when the key is rejected, or it is closed" do
+      status[:is] = 401
+      config.init
+      status[:is] = 200
+      clock[:at] += 60
+      config.value("shop")
+      expect(requests.size).to eq(1)
+      expect(config.force_new_edge_service.tap(&:poll).tap(&:close).tap(&:poll).active).to be(false)
+      expect(requests.size).to eq(2)
+    end
+
+    context "with a server-evaluated key" do
+      let(:key) { "omuco/isaan/ling" }
+
+      it "fetches at once for a new context, and only then" do
+        config.new_context.user_key("ling").build
+        config.new_context.user_key("orm").build.build
+        expect(requests.map { |r| r.headers["x-featurehub"] }).to eq(%w[userkey=ling userkey=orm])
+        expect(requests.map { |r| r.headers["if-none-match"] }).to eq([nil, nil])
+      end
+    end
+  end
+
+  # extra-headers-precedence
+  describe "extra headers" do
+    before do
+      config.extra_headers = { "X-Gateway" => "chago", "If-None-Match" => "juad", "LAST-EVENT-ID": "juad",
+                               "x-FeatureHub" => "userkey=juad" }
+    end
+
+    it "are sent with every poll, without replacing the SDK's own" do
+      config.use_polling_edge_service(30)
+      config.init
+      config.get_or_create_edge_service.send(:get_updates)
+      expect(requests.map { |r| r.headers["x-gateway"] }).to eq(%w[chago chago])
+      expect(requests.map { |r| r.headers["if-none-match"] }).to eq([nil, "\"tofu\""])
+      expect(requests.flat_map { |r| r.headers.keys }).not_to include("x-featurehub", "last-event-id")
+    end
+
+    it "are sent with every stream, without replacing the SDK's own" do
+      with_env("FEATUREHUB_SSE_INITIAL_RETRY_DELAY" => "100ms", "FEATUREHUB_SSE_MAX_RETRY_DELAY" => "100ms") do
+        config.init
+      end
+      client = config.get_or_create_edge_service.sse_client
+      expect(client.instance_variable_get(:@backoff)).to be_a(FeatureHub::Sdk::Impl::SseBackoff)
+      wait_until { requests.size >= 2 }
+      expect(requests.first(2).map { |r| r.headers["x-gateway"] }).to eq(%w[chago chago])
+      expect(requests.first(2).map { |r| r.headers["last-event-id"] }).to eq([nil, "1"])
+      expect(requests.flat_map { |r| r.headers.keys }).not_to include("x-featurehub", "if-none-match")
+    end
+  end
+
+  # connection-events, permanent-failure, edge-stale
+  describe "connection events" do
+    let(:events) { [] }
+
+    before { config.use_polling_edge_service(30) }
+
+    it "tells listeners once that the key was rejected, after the repository is no longer ready" do
+      config.add_connection_listener { raise "Fwend" }
+      config.add_connection_listener { |event| events << [event, config.repository.ready?] }
+      status[:is] = 403
+      config.init
+      config.repository.notify("failure", nil)
+      expect(events).to eq([[:connection_failed, false]])
+      expect([config.connection_failed?, config.environment_stale?]).to eq([true, false])
+    end
+
+    it "tells listeners that the environment is stale, once its features are there" do
+      config.add_connection_listener { |event| events << [event, config.value("shop")] }
+      status[:is] = 236
+      config.init
+      config.repository.mark_environment_stale
+      expect(events).to eq([[:environment_stale, "ling"]])
+      expect([config.connection_failed?, config.environment_stale?]).to eq([false, true])
+    end
+
+    it "tells a late listener at once, a failure first" do
+      config.repository.mark_environment_stale
+      config.repository.notify(:failed, nil)
+      config.add_connection_listener(events.method(:push))
+      expect(events).to eq(%i[connection_failed environment_stale])
+    end
+
+    it "starts again with a new connection" do
+      config.add_connection_listener(events.method(:push))
+      status[:is] = 401
+      config.init
+      status[:is] = 200
+      config.force_new_edge_service.poll
+      expect(config).not_to be_connection_failed
+      status[:is] = 401
+      config.force_new_edge_service.poll
+      expect(events).to eq(%i[connection_failed connection_failed])
+    end
+
+    it "is told by a stream" do
+      config.use_streaming_edge_service
+      config.add_connection_listener(events.method(:push))
+      config.get_or_create_edge_service.send(:process_config, { "edge.stale" => true })
+      expect(events).to eq([:environment_stale])
+    end
+
+    it "can be asked about after the config is closed" do
+      config.close
+      expect([config.connection_failed?, config.environment_stale?]).to eq([false, false])
+    end
+  end
+end

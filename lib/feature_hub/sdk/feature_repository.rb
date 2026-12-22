@@ -26,6 +26,8 @@ module FeatureHub
         @features = {}
         @ready = false
         @logger = logger
+        @connection_listeners = []
+        @connection_events = []
       end
 
       def apply(strategies, key, feature_id, context)
@@ -34,6 +36,43 @@ module FeatureHub
 
       def notify(status, data, source = "unknown")
         @update_lock.synchronize { apply_update(status, data, source) }
+        connection_event(:connection_failed) if %w[failed failure].include?(status.to_s)
+      end
+
+      # Whether FeatureHub has rejected the connection, so that there will be no more updates from it
+      def connection_failed?
+        @connection_events.include?(:connection_failed)
+      end
+
+      # Whether FeatureHub has said that it will not update this environment's features again
+      def environment_stale?
+        @connection_events.include?(:environment_stale)
+      end
+
+      def mark_environment_stale
+        return unless connection_event(:environment_stale)
+
+        @logger&.warn("[featurehubsdk] the environment is stale, so its features will not be updated again")
+      end
+
+      # Calls the listener with :connection_failed or :environment_stale when either happens, once for each connection,
+      # or at once if it already has.
+      def add_connection_listener(listener = nil, &block)
+        listener ||= block
+        raise ArgumentError, "a listener or a block is needed" unless listener.respond_to?(:call)
+
+        past = @update_lock.synchronize do
+          @connection_listeners += [listener]
+          @connection_events
+        end
+        # a failure first, if there has been both
+        past.sort.each { |event| tell(listener, event) }
+        listener
+      end
+
+      # Called when there is a new connection, as what happened to the last one no longer applies
+      def new_connection
+        @update_lock.synchronize { @connection_events = [] }
       end
 
       # Identifies what the repository holds, once its raw update listeners have been given all of it; until then, nil
@@ -105,6 +144,25 @@ module FeatureHub
       end
 
       private
+
+      # Returns whether this is the first time. The listeners are not called while holding the lock, as they may wait
+      # for something that needs it.
+      def connection_event(event)
+        listeners = @update_lock.synchronize do
+          return false if @connection_events.include?(event)
+
+          @connection_events += [event]
+          @connection_listeners
+        end
+        listeners.each { |listener| tell(listener, event) }
+        true
+      end
+
+      def tell(listener, event)
+        listener.call(event)
+      rescue StandardError => e
+        @logger&.error("[featurehubsdk] a connection listener failed: #{e.message}")
+      end
 
       def apply_update(status, data, source = "unknown")
         return unless status

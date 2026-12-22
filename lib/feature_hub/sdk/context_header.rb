@@ -37,7 +37,7 @@ module FeatureHub
       # A-Z a-z 0-9 - _ . ! ~ * ' ( ) as %XX with uppercase hex. URI.encode_www_form_component is form
       # encoding (a space as "+") and encodes ~ ! ' ( ), so it is not used.
       def encode_uri_component(value)
-        value.to_s.encode(Encoding::UTF_8).bytes.map do |b|
+        utf8(value.to_s).bytes.map do |b|
           UNRESERVED.include?(b) ? b.chr : format("%%%02X", b)
         end.join
       end
@@ -79,8 +79,18 @@ module FeatureHub
         when DateTime
           value.to_time.getutc.iso8601
         else
-          value.to_s
+          utf8(value.to_s)
         end
+      end
+
+      # Bytes that are not marked as text, as in a Rack header, are taken to be UTF-8
+      def utf8(text)
+        return text if text.encoding == Encoding::UTF_8
+        if [Encoding::BINARY, Encoding::US_ASCII].include?(text.encoding)
+          return text.dup.force_encoding(Encoding::UTF_8)
+        end
+
+        text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
       end
     end
   end

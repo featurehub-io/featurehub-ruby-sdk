@@ -13,12 +13,14 @@ module FeatureHub
     class PollingEdgeService < EdgeService
       attr_reader :api_keys, :edge_url, :interval, :stopped, :etag, :cancel, :sha_context
 
-      def initialize(repository, api_keys, edge_url, interval, logger = nil)
+      def initialize(repository, api_keys, edge_url, interval, logger = nil, headers: {}) # rubocop:disable Metrics/ParameterLists
         super(repository, api_keys, edge_url, logger)
 
         @interval = interval
+        @extra_headers = ExtraHeaders.clean(headers)
 
         @task = nil
+        @polled_once = false
         @cancel = false
         @context = nil
         @etag = nil
@@ -38,7 +40,10 @@ module FeatureHub
 
       def update_interval(interval)
         @interval = interval
-        if @task.nil?
+        if interval.zero?
+          @polled_once = true if active
+          shutdown_task
+        elsif @task.nil?
           poll
         else
           @task.execution_interval = interval
@@ -46,16 +51,9 @@ module FeatureHub
       end
 
       def context_change(new_header)
-        @context_lock.synchronize do
-          return if new_header == @context
+        return unless use_context(new_header)
 
-          # the ETag is of the features for the old context
-          @etag = nil
-          @context = new_header
-          @sha_context = ContextHeader.context_sha(@context)
-        end
-
-        if active
+        if active || (@polled_once && !@stopped)
           get_updates
         else
           poll
@@ -72,8 +70,22 @@ module FeatureHub
 
       private
 
+      # Returns whether it is a different context
+      def use_context(new_header)
+        @context_lock.synchronize do
+          return false if new_header == @context
+
+          # the ETag is of the features for the old context
+          @etag = nil
+          @context = new_header
+          @sha_context = ContextHeader.context_sha(@context)
+          true
+        end
+      end
+
       def poll_with_interval
         return if @cancel || !@task.nil? || @stopped
+        return poll_once if @interval.zero?
 
         @logger&.debug("starting polling for #{determine_request_url}")
         @task = Concurrent::TimerTask.new(execution_interval: @interval, run_now: false) do
@@ -83,6 +95,14 @@ module FeatureHub
         get_updates
 
         @task&.execute # could have been shutdown
+      end
+
+      # An interval of 0: `build` polls too, so later calls have to do nothing
+      def poll_once
+        return if @polled_once
+
+        @polled_once = true
+        get_updates
       end
 
       def cancel_task
@@ -109,7 +129,7 @@ module FeatureHub
           accept: "application/json",
           "X-SDK": "Ruby",
           "X-SDK-Version": FeatureHub::Sdk::VERSION
-        }
+        }.merge(@extra_headers)
 
         headers["x-featurehub"] = context unless context.nil? || context.empty?
         headers["if-none-match"] = etag unless etag.nil?
@@ -123,6 +143,7 @@ module FeatureHub
           when 236
             success(resp, context)
             stopped_task
+            @repository.mark_environment_stale
           when 400..499 # the key is not accepted, and asking again will not change that
             @repository.notify("failed", nil, "polling")
             @cancel = true
@@ -176,7 +197,7 @@ module FeatureHub
       def generate_url
         api_key_cat = (@api_keys.map { |key| "apiKey=#{key}" } * "&")
         @url = "features?#{api_key_cat}"
-        @timeout = ENV.fetch("FEATUREHUB_POLL_HTTP_TIMEOUT", "12").to_i
+        @timeout = ConnectionSettings.new(@logger).poll_timeout
         @conn = Faraday.new(url: @edge_url) do |f|
           # support whatever compression is available from server
           f.request :gzip

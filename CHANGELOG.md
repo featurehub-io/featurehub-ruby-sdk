@@ -1,11 +1,29 @@
-## [Unreleased]
+## [2.3.0] - 2026-12-22
+
+**Rollout strategies are evaluated differently, so client-evaluated features can give some users a different value than
+2.2.0 did.** See "Rollout strategies" below before you upgrade.
+
+New:
 
 - read-only mode: `FeatureHubConfig.read_only(api_key)` gets features only from a `RedisSessionStore` or
 `MemcacheSessionStore`. It makes no connection to FeatureHub, never writes to the store, and reads it every 5 seconds
 unless `refresh_timeout` is given. Another process has to keep the store up to date.
+- passive polling: `use_passive_polling_edge_service(interval)` polls only when a feature is asked for.
+- a polling interval of 0 polls once. It used to raise an error.
+- `FEATUREHUB_CONNECT_TYPE` and `FEATUREHUB_CONNECT_INTERVAL` choose how to connect, and `FEATUREHUB_POLLING_REQ_TIMEOUT`
+and the `FEATUREHUB_SSE_` variables set timeouts and retries, as in the other SDKs. `FEATUREHUB_POLL_INTERVAL`,
+`FEATUREHUB_POLLING_INTERVAL` and `FEATUREHUB_POLL_HTTP_TIMEOUT` still work, but are deprecated.
+- `use_streaming_edge_service` streams, whatever the environment variables say.
+- `extra_headers=` sends headers of your own with every request to FeatureHub.
+- `connection_failed?`, `environment_stale?` and `add_connection_listener` say when there will be no more updates.
+- `feature_updater`, and `FeatureUpdater`, change a feature's value or lock in FeatureHub, for tests and tools.
 
-## [2.2.1] - 2026-12-22
+Server-evaluated API keys:
 
+- fix: building a context with attributes raised a `NoMethodError` when streaming, which is the default. Streaming cannot
+send a context, so it now raises an `ArgumentError` that says to use polling.
+- if both `FEATUREHUB_CLIENT_API_KEY` and `FEATUREHUB_SERVER_API_KEY` are set, the client-evaluated key is used. It used
+to raise an error.
 - fix: a server-evaluated context with more than one attribute was sent to Edge as a single attribute. The
 `x-featurehub` header joined attributes with `&`, but Edge splits it on `,`, so `userkey=fred&country=nz` was
 read as the user key `fred&country=nz` and rollout strategies matched against the wrong context. Only the first
@@ -14,12 +32,16 @@ value of a multi-valued attribute was sent, too.
 SDK sends the same values for the same context: keys and values are encoded as JavaScript's `encodeURIComponent`
 does (a space is `%20`, no longer `+`), attributes are sorted, and an empty context sends `contextSha=0` and no
 header.
+- very small and very large numbers in the header are written as JavaScript writes them.
+
+Redis and Memcache stores:
+
 - fix: `MemcacheSessionStore` never saved live updates, as it did not register itself with the repository. It now
 does, so remove any `register_raw_update_listener` call you made for it.
 - fix: `MemcacheSessionStore` could overwrite another process's features after losing a race to write, leave its two
 items disagreeing, and store a partial set of features after an eviction. It now keeps the features in one item,
 `{prefix}_{environment_id}_features`, written only by compare-and-set. The previous two items are no longer used, and
-can be deleted.
+can be deleted. While you upgrade, processes on 2.2.0 and on 2.3.0 do not share features through Memcache.
 - `MemcacheSessionStore` removes features that are no longer in FeatureHub, merges with other processes' writes
 when it retries, loads the stored features before its constructor returns, and has `connected?`. It logs an error and
 does not attach with a server-evaluated API key, or without an API key.
@@ -39,10 +61,8 @@ features arrive before a store is created or has read what is stored, they are w
 - fix: if the Redis and Memcache stores could not remove a deleted feature, their next refresh could bring it back. It
 now stays deleted, and the next write removes it.
 - fix: a process whose first update was a single feature could wait for `refresh_timeout` to load the stored features.
-- very small and very large numbers in the `x-featurehub` header are written as JavaScript writes them.
 
-Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0), so
-**client-evaluated features can give some users a different value than 2.2.0 did**:
+Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0):
 
 - fix: of several percentage rollouts, only the first was ever used. With 20% and then 30%, nobody was given the
 second value; now 30% of users are.
@@ -55,6 +75,7 @@ rather than a string, raised an error. It now does not match, "not equals" and "
 - "not equals" and "excludes" need all of a user's values to pass, where one was enough. Someone who is both `admin` and
 `viewer` is now excluded by "excludes admin".
 - numbers support only "equals", "not equals" and the greater and less comparisons; other conditions never match.
+- IP address rules support only IPv4: an IPv6 address or block never matches, "not equals" and "excludes" included.
 - in regular expressions, `^` and `$` are the ends of the whole value, not of a line.
 - the `sem_version` gem is no longer a dependency.
 
@@ -70,7 +91,7 @@ ETag again.
 - the polling interval is always the one you set. It is no longer changed by a `Cache-Control` header.
 - fix: streaming ignored FeatureHub saying that an environment is stale, or that the connection has failed.
 - fix: a feature that did not say whether it was locked was treated as missing. A feature without a version or type is
-skipped, rather than raising an error.
+skipped, rather than raising an error. This includes any that your tests give to `repository.notify`.
 
 Environment variable overrides:
 

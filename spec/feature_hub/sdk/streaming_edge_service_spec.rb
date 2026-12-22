@@ -57,6 +57,7 @@ RSpec.describe FeatureHub::Sdk::StreamingEdgeService do
 
   %w[true false null].each do |value|
     it "should stop when the environment is stale, with #{value}" do
+      expect(repo).to receive(:mark_environment_stale)
       expect(sse).to receive(:close)
       receive_events([:config, "{\"edge.stale\": #{value}}"])
       streaming.poll

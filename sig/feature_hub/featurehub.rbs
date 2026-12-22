@@ -252,6 +252,16 @@ module FeatureHub
 
       def feature_hub_features: -> Array[FeatureState]?
 
+      def connection_failed?: -> bool
+
+      def environment_stale?: -> bool
+
+      def mark_environment_stale: -> void
+
+      def new_connection: -> void
+
+      def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
+
       def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
     end
 
@@ -324,6 +334,10 @@ module FeatureHub
       def context_change: (new_header: String?) -> void
 
       def close: -> void
+
+      def refresh_if_stale: -> void
+
+      def self.refresh: (untyped edge) -> void
     end
 
     class ServerEvalFeatureContext < ClientContext
@@ -360,7 +374,23 @@ module FeatureHub
       # can't figure this out
       # def edge_service_provider:
       #
-      def use_polling_edge_service: (interval: int?) -> void
+      def use_polling_edge_service: (?(Numeric | String)? interval) -> void
+
+      def use_passive_polling_edge_service: (?Numeric? interval) -> void
+
+      def use_streaming_edge_service: -> void
+
+      attr_reader extra_headers: Hash[String, String]
+
+      def extra_headers=: (Hash[untyped, untyped]? headers) -> void
+
+      def connection_failed?: -> bool
+
+      def environment_stale?: -> bool
+
+      def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
+
+      def feature_updater: (?timeout: Numeric) -> FeatureUpdater
 
       def register_interceptor: (interceptor: ValueInterceptor) -> void
 
@@ -374,8 +404,26 @@ module FeatureHub
       def close: -> void
     end
 
-    class PollingEdgeService
+    class PollingEdgeService < EdgeService
+    end
 
+    class PassivePollingEdgeService < PollingEdgeService
+    end
+
+    class FeatureUpdater
+      DEFAULT_TIMEOUT: Integer
+
+      class Result
+        attr_reader outcome: Symbol
+        attr_reader status: Integer?
+        attr_reader retry_after: Integer?
+
+        def success?: -> bool
+      end
+
+      def initialize: (String edge_url, String api_key, ?headers: Hash[untyped, untyped], ?timeout: Numeric, ?logger: untyped) -> void
+
+      def update: (String | Symbol key, ?value: untyped, ?lock: bool?, ?clear: bool) -> Result
     end
 
     class RolloutStrategyCondition

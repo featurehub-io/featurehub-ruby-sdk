@@ -185,6 +185,11 @@ module FeatureHub
       def build_sync
         self
       end
+
+      def feature(key)
+        EdgeService.refresh(@edge)
+        super
+      end
     end
 
     # context used when evaluating server side
@@ -204,6 +209,9 @@ module FeatureHub
         if @old_header.nil? && new_header.empty?
           @edge.poll
         elsif new_header != @old_header
+          # raises if the context cannot be used, before anything has changed
+          @edge.check_context(new_header) if @edge.respond_to?(:check_context)
+
           @old_header = new_header
           @repo.not_ready!
 
@@ -215,6 +223,11 @@ module FeatureHub
 
       def build_sync
         build
+      end
+
+      def feature(key)
+        EdgeService.refresh(@edge)
+        super
       end
     end
   end
