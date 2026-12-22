@@ -370,4 +370,35 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       repo.close
     end
   end
+
+  describe "a set read before an update" do
+    let(:repo) { described_class.new }
+    let(:ling) { { "id" => "1", "key" => "ling", "version" => 1, "type" => "STRING", "value" => "juad" } }
+    let(:orm) { ling.merge("id" => "2", "key" => "orm") }
+
+    it "is only applied if there has been no update since" do
+      repo.notify("features", [ling])
+      revision = repo.settled_revision
+      repo.notify("feature", orm)
+      aggregate_failures do
+        expect(repo.notify_unless_changed(revision, [ling], "redis-store")).to eq(false)
+        expect(repo.feature("orm")).to be_exists
+        expect(repo.notify_unless_changed(repo.settled_revision, [ling], "redis-store")).to eq(true)
+        expect(repo.feature("orm")).not_to be_exists
+      end
+    end
+
+    it "is not settled until the raw listeners have been told" do
+      blocker = Queue.new
+      listener = FeatureHub::Sdk::RawUpdateFeatureListener.new
+      listener.define_singleton_method(:process_updates) { |_, _| blocker.pop }
+      repo.register_raw_update_listener(listener)
+      repo.notify("features", [ling])
+      expect(repo.settled_revision).to be_nil
+      blocker << true
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+      sleep(0.01) until repo.settled_revision || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      expect(repo.settled_revision).not_to be_nil
+    end
+  end
 end

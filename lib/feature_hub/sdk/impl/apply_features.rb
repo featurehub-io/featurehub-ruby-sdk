@@ -62,7 +62,7 @@ module FeatureHub
         def match_attribute(context, rs_attr)
           rs_attr.attributes.all? do |attr|
             supplied_values = context.get_attr(attr.field_name)
-            supplied_values = current_time(attr.field_type) if supplied_values.empty?
+            supplied_values = current_time(context, attr) if supplied_values.empty?
 
             matches?(supplied_values, attr)
           end
@@ -86,11 +86,11 @@ module FeatureHub
 
         private
 
-        def current_time(field_type)
-          case field_type
-          when "DATE", "DATETIME" then [Time.now.utc]
-          else []
-          end
+        # A date the context does not have is the current one. One it has, but without a value, is not.
+        def current_time(context, attr)
+          return [] unless %w[DATE DATETIME].include?(attr.field_type)
+
+          !context.attribute?(attr.field_name) || attr.field_name.casecmp?("now") ? [Time.now.utc] : []
         end
 
         # An exclusion needs every supplied value to match, so that none of them is excluded; the others need one.

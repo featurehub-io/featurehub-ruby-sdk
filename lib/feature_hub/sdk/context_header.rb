@@ -42,21 +42,38 @@ module FeatureHub
         end.join
       end
 
+      # JavaScript's String(number): the same digits as Ruby's, but plain from 0.000001 up to 1e21
+      def js_number(value)
+        return "NaN" if value.nan?
+        return value.positive? ? "Infinity" : "-Infinity" if value.infinite?
+        return "0" if value.zero?
+
+        # 1.0e-05 or 123.45, as digits and where the decimal point is, counted from before the first of them
+        mantissa, exponent = value.abs.to_s.split("e")
+        whole, fraction = mantissa.split(".")
+        digits = (whole + fraction).sub(/\A0+/, "")
+        point = whole.length + exponent.to_i - (whole.length + fraction.length - digits.length)
+        digits = digits.sub(/0+\z/, "")
+        text = if point > 21 || point < -5
+                 fraction = digits.length > 1 ? ".#{digits[1..]}" : ""
+                 "#{digits[0]}#{fraction}e#{format("%+d", point - 1)}"
+               elsif point <= 0
+                 "0.#{"0" * -point}#{digits}"
+               elsif digits.length <= point
+                 digits.ljust(point, "0")
+               else
+                 "#{digits[0...point]}.#{digits[point..]}"
+               end
+        value.negative? ? "-#{text}" : text
+      end
+
       # How a value becomes a string (featurehub-protocol.yaml encoding.evaluation_context.wire_value),
       # following JavaScript's String(): whole floats have no fraction (3.0 -> "3"), and times are UTC
       # ISO-8601 to the second.
       def wire_value(value)
         case value
         when Float
-          if value.nan?
-            "NaN"
-          elsif value.infinite?
-            value.positive? ? "Infinity" : "-Infinity"
-          elsif value == value.truncate
-            value.to_i.to_s
-          else
-            value.to_s
-          end
+          js_number(value)
         when Time
           value.getutc.iso8601
         when DateTime

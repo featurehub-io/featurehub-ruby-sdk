@@ -475,4 +475,107 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 5
     end
   end
+
+  describe "alongside FeatureHub's own updates" do
+    let(:repository) { config.repository }
+
+    # Runs the block when the store has read, and before the repository is given what it read
+    def before_next_delivery
+      done = false
+      allow(repository).to receive(:notify_unless_changed).and_wrap_original do |original, *args|
+        unless done
+          done = true
+          yield
+        end
+        original.call(*args)
+      end
+    end
+
+    it "does not remove a feature that arrives while it refreshes" do
+      seed([ling])
+      store
+      seed([feature("ling", 2)])
+      before_next_delivery { repository.notify("feature", orm, "streaming") }
+      store.send(:check_for_updates)
+      aggregate_failures do
+        expect(repository.feature("orm_key")).to be_exists
+        expect(repository.feature("ling_key").version).to eq(2)
+        expect(stored_versions).to eq("ling" => 2, "orm" => 1)
+      end
+    end
+
+    it "does not bring back a feature that is deleted while it refreshes" do
+      seed([ling, orm])
+      store
+      seed([feature("ling", 2), orm])
+      before_next_delivery { repository.notify("delete_feature", orm, "streaming") }
+      store.send(:check_for_updates)
+      expect(repository.feature("orm_key")).not_to be_exists
+      expect(stored_versions).to eq("ling" => 2)
+    end
+
+    it "keeps what arrives while it starts, and can write all of it" do
+      seed([ling])
+      before_next_delivery { repository.notify("features", [feature("ling", 2), orm], "streaming") }
+      store
+      expect(repository.feature("orm_key")).to be_exists
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1)
+    end
+
+    it "keeps the features the repository had before it was created" do
+      repository.notify("features", [feature("ling", 2), orm], "streaming")
+      seed([ling, tofu])
+      store
+      aggregate_failures do
+        expect(repository.feature("ling_key").version).to eq(2)
+        expect(repository.feature("orm_key")).to be_exists
+        expect(repository.feature("tofu_key")).to be_exists
+      end
+    end
+
+    it "gives the repository what a write merged from another process" do
+      seed([ling])
+      store
+      seed([feature("ling", 2, "always wonder"), tofu])
+      repository.notify("feature", orm, "streaming")
+      repository.notify("feature", feature("orm", 2), "streaming")
+      store.send(:check_for_updates)
+      aggregate_failures do
+        expect(repository.feature("ling_key").string).to eq("always wonder")
+        expect(repository.feature("tofu_key")).to be_exists
+        expect(repository.feature("orm_key").version).to eq(2)
+      end
+      expect(repository).not_to receive(:notify)
+      store.send(:check_for_updates)
+    end
+
+    it "does not remove a feature it failed to store" do
+      seed([ling])
+      store
+      allow(store).to receive(:exchange).and_return(false)
+      repository.notify("feature", orm, "streaming")
+      seed([feature("ling", 2)])
+      store.send(:check_for_updates)
+      expect(repository.feature("orm_key")).to be_exists
+      expect(repository.feature("ling_key").version).to eq(2)
+    end
+
+    it "does not store an older version when what was stored has gone" do
+      store.process_updates([feature("ling", 5), orm], "streaming")
+      client.flush
+      store.process_updates([ling], "streaming")
+      expect(stored_versions).to eq("ling" => 5)
+    end
+
+    it "tries again later if the repository keeps changing" do
+      store
+      allow(repository).to receive(:settled_revision).and_return(nil)
+      seed([ling])
+      store.send(:check_for_updates)
+      expect(repository.feature("ling_key")).not_to be_exists
+      allow(repository).to receive(:settled_revision).and_call_original
+      store.send(:check_for_updates)
+      expect(repository.feature("ling_key")).to be_exists
+    end
+  end
 end

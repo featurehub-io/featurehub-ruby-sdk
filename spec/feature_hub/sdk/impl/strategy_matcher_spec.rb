@@ -266,4 +266,12 @@ RSpec.describe FeatureHub::Sdk::Impl::StrategyMatcher do
       equals("EQUALS", ["2020-06-15"], 1_592_179_200_000, false)
     end
   end
+
+  it "ignores ranges with an invalid pre-release" do
+    @field_type = "SEMANTIC_VERSION"
+    ["1.2.3-01", ">=1.2.3-01", "1.2.3-01 - 2.0.0", "1.2.3-0 - 1.2.3-01"].each do |range|
+      equals("INCLUDES", [range], "1.2.3-1", false)
+    end
+    equals("INCLUDES", ["1.2.3-0a.1"], "1.2.3-0a.1", true)
+  end
 end

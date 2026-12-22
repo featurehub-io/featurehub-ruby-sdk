@@ -33,32 +33,32 @@ module FeatureHub
       end
 
       def user_key(value)
-        @attributes[ContextKeys::USERKEY] = as_list(value)
+        set(ContextKeys::USERKEY, value)
         self
       end
 
       def session_key(value)
-        @attributes[ContextKeys::SESSION] = as_list(value)
+        set(ContextKeys::SESSION, value)
         self
       end
 
       def country(value)
-        @attributes[ContextKeys::COUNTRY] = as_list(value)
+        set(ContextKeys::COUNTRY, value)
         self
       end
 
       def device(value)
-        @attributes[ContextKeys::DEVICE] = as_list(value)
+        set(ContextKeys::DEVICE, value)
         self
       end
 
       def platform(value)
-        @attributes[ContextKeys::PLATFORM] = as_list(value)
+        set(ContextKeys::PLATFORM, value)
         self
       end
 
       def version(value)
-        @attributes[ContextKeys::VERSION] = as_list(value)
+        set(ContextKeys::VERSION, value)
         self
       end
 
@@ -95,6 +95,11 @@ module FeatureHub
 
       def get_attr(key, default_val = nil)
         (@attributes[key.to_sym] || [default_val]).compact
+      end
+
+      # Whether the context has the attribute, even if only as a list without values
+      def attribute?(key)
+        @attributes.key?(key.to_sym)
       end
 
       def default_percentage_key
@@ -154,6 +159,10 @@ module FeatureHub
       end
 
       private
+
+      def set(key, value)
+        value.nil? ? @attributes.delete(key) : @attributes[key] = as_list(value)
+      end
 
       def as_list(value)
         value.is_a?(Array) ? value : [value]

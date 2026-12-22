@@ -245,6 +245,10 @@ module FeatureHub
       def not_ready!: -> void
 
       def extract_feature_state: -> Array[FeatureState]
+
+      def settled_revision: -> Integer?
+
+      def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
     end
 
     class ClientContext

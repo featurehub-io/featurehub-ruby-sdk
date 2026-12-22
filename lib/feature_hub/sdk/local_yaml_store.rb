@@ -58,7 +58,7 @@ module FeatureHub
         case value
         when true, false, nil then value
         when Integer, Float then value.to_f
-        when Hash, Array then value.to_json
+        when Hash, Array then LocalYamlFile.json(value)
         else LocalYamlFile.text(value)
         end
       end

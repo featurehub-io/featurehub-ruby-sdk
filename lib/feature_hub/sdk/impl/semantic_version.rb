@@ -20,9 +20,14 @@ module FeatureHub
           return nil if match.nil?
 
           prerelease = match[4]&.split(".") || []
-          return nil if prerelease.any? { |id| id.match?(/\A0\d+\z/) }
+          return nil unless valid_prerelease?(prerelease)
 
           new([match[1], match[2], match[3]].map(&:to_i), prerelease)
+        end
+
+        # Numeric identifiers have no leading zeros
+        def self.valid_prerelease?(identifiers)
+          identifiers.none? { |id| id.match?(/\A0\d+\z/) }
         end
 
         def initialize(release, prerelease = [])
@@ -81,16 +86,22 @@ module FeatureHub
         # A list of [operator, version], all of which must hold
         def self.parse_set(text)
           hyphen = HYPHEN.match(text)
-          return hyphen_range(hyphen.captures) if hyphen
+          if hyphen
+            return valid_prereleases?(hyphen[4], hyphen[8]) ? hyphen_range(hyphen.captures) : nil
+          end
 
           tokens = text.gsub(/(\^|~>?|[<>]=?|=)\s+/, '\1').split
           comparators = tokens.map do |token|
             match = COMPARATOR.match(token)
-            return nil if match.nil?
+            return nil if match.nil? || !valid_prereleases?(match[5])
 
             expand(match[1], *match.captures[1..])
           end
           comparators.flatten(1)
+        end
+
+        def self.valid_prereleases?(*texts)
+          texts.compact.all? { |text| SemanticVersion.valid_prerelease?(text.split(".")) }
         end
 
         def self.expand(operator, major, minor, patch, prerelease)
@@ -156,7 +167,8 @@ module FeatureHub
           lowest(numbers[0..-2] + [numbers.last + 1], "0")
         end
 
-        private_class_method :parse_set, :expand, :numbers_of, :caret, :tilde, :simple, :hyphen_range, :lowest, :after
+        private_class_method :parse_set, :valid_prereleases?, :expand, :numbers_of, :caret, :tilde, :simple,
+                             :hyphen_range, :lowest, :after
 
         def initialize(sets)
           @sets = sets

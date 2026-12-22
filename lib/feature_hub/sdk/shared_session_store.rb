@@ -33,6 +33,11 @@ module FeatureHub
         @last_features = []
         # Every feature this process knows of, written or not, to restore a store that was emptied; nil until a full set
         @known_features = nil
+        # Whether the store has something from another process that the repository has not been given
+        @undelivered = false
+        # Whether @known_features has something that is not stored, so a stored set must not remove it
+        @unwritten = false
+        @remembered = 0
         @mutex = Mutex.new
         @closing = Concurrent::Event.new
         @connected = false
@@ -47,8 +52,10 @@ module FeatureHub
         @client = @owns_client ? open_client(connection_or_client, options) : connection_or_client
         @connected = true
 
-        check_for_updates
+        # before reading, so as not to miss an update that arrives meanwhile
         config.register_raw_update_listener(self)
+        adopt(@repository.extract_feature_state)
+        check_for_updates
         start_timer(options.refresh_timeout)
         @logger&.debug("[featurehubsdk] started #{name} store")
       end
@@ -61,7 +68,9 @@ module FeatureHub
       def process_updates(features, source)
         follow(source) do
           removed = ids_of(@last_features) - ids_of(features)
-          @known_features = features
+          # as in the repository, an older version does not replace a newer one
+          known = ids_and_features(@known_features || [])
+          @known_features = features.map { |f| [f, known[f["id"]]].compact.max_by { |v| version_of(v) } }
 
           write(features) { removed }
         end
@@ -151,19 +160,50 @@ module FeatureHub
 
       # Loads the stored features if they are not the ones this process last saw. If none are stored, changes nothing.
       def check_for_updates
-        features = @mutex.synchronize do
-          next unless connected?
+        attempt = 0
+        while attempt < @retry_update_count
+          return if attempt.positive? && @closing.wait(@backoff_timeout / 1000.0)
+          return if refreshed?
 
-          features, sha = read_changes
-          remember(features, sha) if features
-          features
+          attempt += 1
         end
-        return if features.nil?
-
-        @logger&.debug("[featurehubsdk] loading #{features.size} feature(s) from #{name}")
-        @repository.notify("features", features, self.class::SOURCE)
+        @logger&.debug("[featurehubsdk] #{name} is not read while features are changing; trying again later")
       rescue StandardError => e
         @logger&.error("[featurehubsdk] unable to read features from #{name}: #{e.message}")
+      end
+
+      # Features the repository had before this store was created, which it would not otherwise be told of
+      def adopt(features)
+        return if features.empty?
+
+        @mutex.synchronize do
+          @known_features ||= features
+          @unwritten = true
+        end
+      end
+
+      # Returns false if the repository was updated meanwhile. What was read may then be older than what it holds, and
+      # would remove a feature that has just been added.
+      def refreshed?
+        revision = @repository.settled_revision
+        return false if revision.nil?
+
+        features, sha, remembered = @mutex.synchronize { [*(read_changes || [nil, nil]), @remembered] if connected? }
+        return true if features.nil?
+
+        @logger&.debug("[featurehubsdk] loading #{features.size} feature(s) from #{name}")
+        delivered = @unwritten ? merge_features(@known_features || [], features) : features
+        return false unless @repository.notify_unless_changed(revision, delivered, self.class::SOURCE)
+
+        @mutex.synchronize do
+          # if there has been a write since, the next refresh reads again
+          if remembered == @remembered
+            @undelivered = false
+            remember(features, sha)
+            @known_features = delivered
+          end
+        end
+        true
       end
 
       # Runs one operation at a time, for updates from anywhere but this store
@@ -190,6 +230,7 @@ module FeatureHub
           attempt += 1
         end
 
+        @unwritten = true
         attempts = error && permanent?(error) ? "" : " after #{@retry_update_count} attempts"
         @logger&.error("[featurehubsdk] failed to update #{name}#{attempts}#{": #{error.message}" if error}")
       end
@@ -201,12 +242,18 @@ module FeatureHub
           features = stored ? merge_features(without(stored, yield(stored)), incoming) : @known_features
           features unless stored && stored_sha == sha_of(features)
         end
-        remember(features, sha_of(features)) if done && features
+        if done && features
+          @undelivered ||= @known_features.nil? || sha_of(@known_features) != sha_of(features)
+          @unwritten = false
+          remember(features, sha_of(features))
+        end
         done
       end
 
       def remember(features, sha)
-        @last_sha = sha
+        # so that the next refresh gives the repository what it has not had
+        @last_sha = @undelivered ? nil : sha
+        @remembered += 1
         @last_features = features
         @known_features = features
       end
@@ -242,6 +289,10 @@ module FeatureHub
 
       def version_of(feature)
         (feature["version"] || 0).to_i
+      end
+
+      def ids_and_features(features)
+        features.to_h { |f| [f["id"], f] }
       end
 
       def ids_of(features)

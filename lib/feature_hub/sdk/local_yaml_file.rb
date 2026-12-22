@@ -18,6 +18,13 @@ module FeatureHub
         value.is_a?(Date) && !value.is_a?(DateTime) ? value.iso8601 : ContextHeader.wire_value(value)
       end
 
+      # The value as JSON text, or nil if it cannot be (it has .nan or .inf in it)
+      def self.json(value)
+        value.to_json
+      rescue JSON::GeneratorError
+        nil
+      end
+
       def initialize(filename = nil, logger = nil)
         from_env = ENV.fetch("FEATUREHUB_LOCAL_YAML", DEFAULT).to_s.strip
         @path = filename || (from_env.empty? ? DEFAULT : from_env)

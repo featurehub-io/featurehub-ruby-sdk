@@ -242,6 +242,7 @@ RSpec.describe FeatureHub::Sdk::LocalYamlValueInterceptor do
       "STRING" => { "true" => [true, "true"], "42" => [true, "42"], "1.0" => [true, "1"], "2.5" => [true, "2.5"],
                     "2026-02-14" => [true, "2026-02-14"], "{a: 1}" => [false, nil], "~" => [false, nil] },
       "JSON" => { "{a: 1}" => [true, '{"a":1}'], "[1, uni]" => [true, '[1,"uni"]'], "'{}'" => [true, "{}"],
+                  "hello" => [false, nil], "{a: .nan}" => [false, nil], "7" => [true, "7"],
                   "~" => [true, nil] }
     }
     conversions.each do |type, values|

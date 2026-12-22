@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "concurrent-ruby"
+require "monitor"
 
 module FeatureHub
   module Sdk
@@ -13,7 +14,10 @@ module FeatureHub
         @strategy_matcher = apply_features || FeatureHub::Sdk::Impl::ApplyFeature.new
         @interceptors = []
         @raw_listeners = []
-        @raw_listener_mutex = Mutex.new
+        # Updates are applied, and queued for the raw listeners, one at a time
+        @update_lock = Monitor.new
+        @revision = 0
+        @deliveries = 0
         @features = {}
         @ready = false
         @logger = logger
@@ -24,42 +28,22 @@ module FeatureHub
       end
 
       def notify(status, data, source = "unknown")
-        return unless status
+        @update_lock.synchronize { apply_update(status, data, source) }
+      end
 
-        if %i[failed failure].include?(status.to_sym)
-          @ready = false
-          return
-        end
+      # Identifies what the repository holds, once its raw update listeners have been given all of it; until then, nil
+      def settled_revision
+        @update_lock.synchronize { @revision if deliveries.zero? }
+      end
 
-        return if data.nil?
+      # Gives the repository a full set that was read while it had this revision. Returns false, having changed nothing,
+      # if there has been an update since: that could be newer than the set.
+      def notify_unless_changed(revision, features, source)
+        @update_lock.synchronize do
+          return false unless revision == @revision
 
-        case status.to_sym
-        when :features
-          unless data.is_a?(Array)
-            @logger&.error("[featurehubsdk] ignored features from #{source} that are not a list")
-            return
-          end
-
-          data = data.select { |feature| valid_feature?(feature, source) }
-          update_features(data)
-          @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
-          @ready = true
-          notify_raw_listeners_async { |l| l.process_updates(data, source) }
-          @logger&.debug("[featurehubsdk] full updates from #{source} are #{data}")
-        when :feature
-          return unless valid_feature?(data, source)
-
-          update_feature(data)
-          @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
-          @ready = true
-          notify_raw_listeners_async { |l| l.process_update(data, source) }
-          @logger&.debug("[featurehubsdk] single feature update from #{source} are #{data}")
-        when :delete_feature
-          return unless data && data["key"]
-
-          delete_feature(data)
-          notify_raw_listeners_async { |l| l.delete_feature(data, source) }
-          @logger&.debug("[featurehubsdk] delete from #{source} are #{data}")
+          notify("features", features, source)
+          true
         end
       end
 
@@ -112,6 +96,47 @@ module FeatureHub
 
       private
 
+      def apply_update(status, data, source = "unknown")
+        return unless status
+
+        if %i[failed failure].include?(status.to_sym)
+          @ready = false
+          return
+        end
+
+        return if data.nil?
+
+        @revision += 1
+        case status.to_sym
+        when :features
+          unless data.is_a?(Array)
+            @logger&.error("[featurehubsdk] ignored features from #{source} that are not a list")
+            return
+          end
+
+          data = data.select { |feature| valid_feature?(feature, source) }
+          update_features(data)
+          @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
+          @ready = true
+          notify_raw_listeners_async { |l| l.process_updates(data, source) }
+          @logger&.debug("[featurehubsdk] full updates from #{source} are #{data}")
+        when :feature
+          return unless valid_feature?(data, source)
+
+          update_feature(data)
+          @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
+          @ready = true
+          notify_raw_listeners_async { |l| l.process_update(data, source) }
+          @logger&.debug("[featurehubsdk] single feature update from #{source} are #{data}")
+        when :delete_feature
+          return unless data && data["key"]
+
+          delete_feature(data)
+          notify_raw_listeners_async { |l| l.delete_feature(data, source) }
+          @logger&.debug("[featurehubsdk] delete from #{source} are #{data}")
+        end
+      end
+
       def delete_feature(data)
         feat = @features[data["key"].to_sym]
 
@@ -146,20 +171,31 @@ module FeatureHub
         return if @raw_listeners.empty?
 
         listeners = @raw_listeners.dup
-        Concurrent::Future.execute(executor: raw_listener_executor) { listeners.each(&block) }
+        executor = raw_listener_executor
+        @deliveries += 1
+        Concurrent::Future.execute(executor: executor) do
+          listeners.each(&block)
+        ensure
+          @update_lock.synchronize { @deliveries -= 1 }
+        end
+      end
+
+      # How many updates the raw listeners have still to be given
+      def deliveries
+        raw_listener_executor
+        @deliveries
       end
 
       # Delivers updates one at a time, in the order they arrived: a listener given a deletion before the full set
       # that preceded it would bring the feature back. Replaced after a fork, as the parent's may have been part way
       # through an update that the child will never finish.
       def raw_listener_executor
-        @raw_listener_mutex.synchronize do
-          if @raw_listener_pid != Process.pid
-            @raw_listener_pid = Process.pid
-            @raw_listener_executor = Concurrent::SerializedExecutionDelegator.new(Concurrent.global_io_executor)
-          end
-          @raw_listener_executor
+        if @raw_listener_pid != Process.pid
+          @raw_listener_pid = Process.pid
+          @raw_listener_executor = Concurrent::SerializedExecutionDelegator.new(Concurrent.global_io_executor)
+          @deliveries = 0
         end
+        @raw_listener_executor
       end
 
       def update_feature(feature_state)

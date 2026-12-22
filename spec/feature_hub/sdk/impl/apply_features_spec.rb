@@ -204,6 +204,19 @@ RSpec.describe FeatureHub::Sdk::Impl::ApplyFeature do
       end
     end
 
+    it "should not take a list without values for today" do
+      greater = { type: "DATE", conditional: "GREATER", values: ["2000-01-01"] }
+      evaluated = lambda do |field, attributes|
+        evaluate(attributes, { id: "1", value: "x", attributes: [greater.merge(fieldName: field)] }).matched
+      end
+      aggregate_failures do
+        expect(evaluated.call("shop", { shop: [nil] })).to eq(false)
+        expect(evaluated.call("country", { country: [] })).to eq(false)
+        expect(evaluated.call("country", { country: nil })).to eq(true)
+        expect(evaluated.call("now", { now: [nil] })).to eq(true)
+      end
+    end
+
     it "should compare a date with today if the context has none" do
       attribute = { fieldName: "now", type: "DATETIME", conditional: "GREATER", values: ["2000-01-01T00:00:00Z"] }
       expect(evaluate({}, { id: "1", value: "x", attributes: [attribute] }).matched).to eq(true)

@@ -4,6 +4,7 @@ require "faraday"
 require "faraday/net_http"
 require "faraday/gzip"
 require "json"
+require "monitor"
 require "concurrent-ruby"
 
 module FeatureHub
@@ -23,6 +24,8 @@ module FeatureHub
         @etag = nil
         @stopped = false
         @sha_context = nil
+        # the context, and the ETag and features that belong to it, change together
+        @context_lock = Monitor.new
 
         generate_url
       end
@@ -43,12 +46,14 @@ module FeatureHub
       end
 
       def context_change(new_header)
-        return if new_header == @context
+        @context_lock.synchronize do
+          return if new_header == @context
 
-        # the ETag is of the features for the old context
-        @etag = nil
-        @context = new_header
-        @sha_context = ContextHeader.context_sha(@context)
+          # the ETag is of the features for the old context
+          @etag = nil
+          @context = new_header
+          @sha_context = ContextHeader.context_sha(@context)
+        end
 
         if active
           get_updates
@@ -99,8 +104,7 @@ module FeatureHub
 
       # rubocop:disable Naming/AccessorMethodName
       def get_updates
-        context = @context
-        url = determine_request_url
+        context, etag, url = @context_lock.synchronize { [@context, @etag, determine_request_url] }
         headers = {
           accept: "application/json",
           "X-SDK": "Ruby",
@@ -108,7 +112,7 @@ module FeatureHub
         }
 
         headers["x-featurehub"] = context unless context.nil? || context.empty?
-        headers["if-none-match"] = @etag unless @etag.nil?
+        headers["if-none-match"] = etag unless etag.nil?
 
         @logger&.debug("polling for #{url}")
         begin
@@ -140,12 +144,14 @@ module FeatureHub
 
       def success(resp, context)
         features = features_of(JSON.parse(resp.body))
-        # the context changed while waiting, so another request is on its way for the new one
-        return if context != @context
+        @context_lock.synchronize do
+          # the context changed while waiting, so another request is on its way for the new one
+          return if context != @context
 
-        @repository.notify("features", features, "polling")
-        # only once the features are in use, or the server would keep replying that nothing has changed
-        @etag = resp.headers["etag"]
+          @repository.notify("features", features, "polling")
+          # only once the features are in use, or the server would keep replying that nothing has changed
+          @etag = resp.headers["etag"]
+        end
       end
 
       # The features of every environment (there is one for each API key) are together the full set
@@ -155,7 +161,8 @@ module FeatureHub
         environments.compact.flat_map do |environment|
           raise "the response has an invalid environment" unless environment.is_a?(Hash)
 
-          features = environment["features"] || []
+          features = environment["features"]
+          features = [] if features.nil?
           raise "the response has an environment whose features are not a list" unless features.is_a?(Array)
 
           features

@@ -46,5 +46,11 @@ RSpec.describe FeatureHub::Sdk::ContextHeader do
     expect(described_class.wire_value(Float::NAN)).to eq("NaN")
     expect(described_class.wire_value(-Float::INFINITY)).to eq("-Infinity")
     expect(described_class.wire_value(2)).to eq("2")
+    # from Node
+    { 0.00001 => "0.00001", 0.000001 => "0.000001", 1e-7 => "1e-7", 1.5e-9 => "1.5e-9", 1e20 => "100000000000000000000",
+      1.2345678901234567e20 => "123456789012345670000", 1e21 => "1e+21", -1.25e30 => "-1.25e+30", -0.0 => "0",
+      3.0 => "3", -123.45 => "-123.45", 0.05 => "0.05", 5e-324 => "5e-324" }.each do |number, text|
+      expect(described_class.wire_value(number)).to eq(text)
+    end
   end
 end

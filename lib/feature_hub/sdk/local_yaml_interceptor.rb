@@ -75,7 +75,7 @@ module FeatureHub
         when FeatureValueType::BOOLEAN then boolean(value)
         when FeatureValueType::NUMBER then number(value)
         when FeatureValueType::STRING then string(value)
-        when FeatureValueType::JSON then [true, value.nil? || value.is_a?(String) ? value : value.to_json]
+        when FeatureValueType::JSON then json(value)
         else NOT_MATCHED
         end
       end
@@ -90,6 +90,18 @@ module FeatureHub
 
       def number(value)
         value.is_a?(Numeric) || (value.is_a?(String) && NUMBER.match?(value)) ? [true, value.to_f] : NOT_MATCHED
+      end
+
+      def json(value)
+        return [true, nil] if value.nil?
+
+        text = value.is_a?(String) ? value : LocalYamlFile.json(value)
+        return NOT_MATCHED if text.nil?
+
+        JSON.parse(text)
+        [true, text]
+      rescue JSON::ParserError
+        NOT_MATCHED
       end
 
       def string(value)

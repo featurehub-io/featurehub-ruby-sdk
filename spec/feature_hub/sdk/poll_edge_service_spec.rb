@@ -217,13 +217,28 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
         expect(poller.etag).to eq("orm")
       end
 
-      ["<html>", '{"features": []}', '["fwend"]', '[{"features": {}}]'].each do |body|
+      ["<html>", '{"features": []}', '["fwend"]', '[{"features": {}}]', '[{"features": false}]'].each do |body|
         it "does not keep the etag of #{body}, which it cannot use" do
           replies(reply(body, "ling"))
           poller.poll
           expect(poller.etag).to be_nil
           expect(repo).not_to have_received(:notify)
         end
+      end
+
+      it "does not keep an etag if the context changes as the features are applied" do
+        replies(reply("[]", "ling"), reply("[]", "orm"))
+        changer = nil
+        allow(repo).to receive(:notify) do
+          next if changer
+
+          changer = Thread.new { poller.context_change("userkey=orm") }
+          sleep(0.1) # it has to wait for the features and etag of the old context
+        end
+        poller.context_change("userkey=ling")
+        changer.join
+        expect(sent).to eq([nil, nil])
+        expect(poller.etag).to eq("orm")
       end
 
       it "drops a reply for a context that has since changed" do

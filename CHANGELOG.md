@@ -26,6 +26,9 @@ and format have not changed. The README no longer suggests a Redis Cluster clien
 - fix: deleting a feature the repository held raised an error, so raw update listeners (and so the Redis and Memcache
 stores) were never told of it.
 - fix: raw update listeners are given updates one at a time, in the order they arrived.
+- fix: the Redis and Memcache stores did not always give this process what they had merged from another one. Their
+refresh now does, and cannot undo an update from FeatureHub that arrives at the same time.
+- very small and very large numbers in the `x-featurehub` header are written as JavaScript writes them.
 
 Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0), so
 **client-evaluated features can give some users a different value than 2.2.0 did**:
@@ -52,7 +55,7 @@ given them in one call.
 - fix: polling could keep the features of the previous context, or keep a response it could not read, as it sent their
 ETag again.
 - every 4xx response now stops polling or streaming for good, where only 400 and 404 stopped polling, and the next
-`build` started it again. `force_new_edge_service` starts a new connection.
+`build` started it again. `config.force_new_edge_service.poll` starts a new connection.
 - the polling interval is always the one you set. It is no longer changed by a `Cache-Control` header.
 - fix: streaming ignored FeatureHub saying that an environment is stale, or that the connection has failed.
 - fix: a feature that did not say whether it was locked was treated as missing. A feature without a version or type is
@@ -71,7 +74,7 @@ Local YAML files:
 - fix: `LocalYamlValueInterceptor` gave a map or list as a Ruby object, so `json` raised an error. It is now JSON text, as
 from FeatureHub.
 - fix: `LocalYamlValueInterceptor` ignored a value of another type, even one that could be converted (`"true"` for a
-boolean, `42` for a string).
+boolean, `42` for a string). Text that is not valid JSON does not override a JSON feature.
 - fix: `LocalYamlStore` gave its features a new id each time and version 1, so it could keep its value over FeatureHub's.
 Its features now have a fixed id for each key, and version 0. A key without a value is a string rather than JSON.
 - a file that cannot be read is logged as an error, if there is a logger. When watching, a change of size is noticed, and

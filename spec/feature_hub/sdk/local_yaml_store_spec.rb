@@ -120,6 +120,11 @@ RSpec.describe FeatureHub::Sdk::LocalYamlStore do
         expect(fs[0]).to include("type" => "STRING", "value" => nil)
       end
 
+      it "loads a map that cannot be JSON without a value, and the other features" do
+        fs = captured_features("flagValues:\n  tofu: {a: .nan}\n  chago: 1\n")
+        expect(fs.map { |f| [f["type"], f["value"]] }).to eq([["JSON", nil], ["NUMBER", 1.0]])
+      end
+
       it "loads dates as strings" do
         fs = captured_features("flagValues:\n  first: 2026-02-14\n  second: 2026-02-14T10:00:00Z\n")
         expect(fs.map { |f| [f["type"], f["value"]] }).to eq([%w[STRING 2026-02-14], %w[STRING 2026-02-14T10:00:00Z]])
