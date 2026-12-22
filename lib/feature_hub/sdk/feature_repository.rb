@@ -235,7 +235,7 @@ module FeatureHub
       # This is every feature there is, so any others have gone. A shared store's may be out of date, though, unless it
       # is the only source.
       def update_features(data, only_source, from_feature_hub)
-        data.each do |feature|
+        one_for_each_key(data, from_feature_hub).each do |feature|
           update_feature(feature) do |holder|
             only_source || (from_feature_hub && made_again?(feature, holder))
           end
@@ -245,6 +245,18 @@ module FeatureHub
         @features.to_a.each do |key, holder|
           holder.update_feature_state(nil) if holder.exists? && !keys.include?(key)
         end
+      end
+
+      # The environments of several API keys can have the same key, and would replace each other's every time, so
+      # the highest version is used, or the last of them. A store's set is of one environment, where the last is the one
+      # that was made again.
+      def one_for_each_key(data, from_feature_hub)
+        data.each_with_object({}) do |feature, chosen|
+          other = chosen[feature["key"]]
+          next if from_feature_hub && other && other["version"] > feature["version"]
+
+          chosen[feature["key"]] = feature
+        end.values
       end
 
       def notify_raw_listeners_async(&block)

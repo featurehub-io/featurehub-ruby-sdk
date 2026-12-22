@@ -424,6 +424,20 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       expect(value_after("features", [ling_orm("1", 6, "always wonder")], "streaming")).to eq("keep silent")
     end
 
+    it "is the highest version, then the last, if the environments of several API keys have the key" do
+      { [7, 1] => "1", [1, 7] => "2", [3, 3] => "2" }.each do |versions, id|
+        repo = described_class.new
+        set = versions.each_with_index.map { |version, i| ling_orm((i + 1).to_s, version, "fiona") }
+        2.times { repo.notify("features", set, "polling") }
+        expect(repo.feature("ling-orm").id).to eq(id)
+      end
+    end
+
+    it "is the last in a store's set" do
+      repo.notify("features", [ling_orm("1", 7, "keep silent"), ling_orm("2", 1, "always wonder")], "redis-store")
+      expect(repo.feature("ling-orm").string).to eq("always wonder")
+    end
+
     it "is not replaced by a single update, or a store that may be out of date" do
       expect(value_after("feature", ling_orm("2", 1, "always wonder"), "streaming")).to eq("keep silent")
       %w[redis-store memcache-store].each do |source|
