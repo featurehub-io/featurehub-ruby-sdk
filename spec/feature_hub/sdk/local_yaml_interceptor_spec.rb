@@ -219,13 +219,6 @@ RSpec.describe FeatureHub::Sdk::LocalYamlValueInterceptor do
       end
     end
 
-    it "returns false when the yaml value type does not match the feature state type" do
-      with_yaml_file("flagValues:\n  MY_FLAG: true\n") do |interceptor|
-        result = interceptor.intercepted_value(:MY_FLAG, nil, fs(FeatureHub::Sdk::FeatureValueType::STRING))
-        expect(result).to eq([false, nil])
-      end
-    end
-
     it "matches a number value against NUMBER type" do
       with_yaml_file("flagValues:\n  MY_NUM: 7\n") do |interceptor|
         matched, value = interceptor.intercepted_value(:MY_NUM, nil, fs(FeatureHub::Sdk::FeatureValueType::NUMBER))
@@ -241,13 +234,54 @@ RSpec.describe FeatureHub::Sdk::LocalYamlValueInterceptor do
       end
     end
 
-    it "matches a complex value against JSON type" do
-      with_yaml_file("flagValues:\n  MY_JSON:\n    a: 1\n") do |interceptor|
-        matched, value = interceptor.intercepted_value(:MY_JSON, nil, fs(FeatureHub::Sdk::FeatureValueType::JSON))
-        expect(matched).to eq(true)
-        expect(value).to be_a(Hash)
-        expect(value["a"]).to eq(1)
+    conversions = {
+      "BOOLEAN" => { "true" => [true, true], '"TRUE"' => [true, true], '"false"' => [true, false],
+                     "juad" => [false, nil], "~" => [false, nil] },
+      "NUMBER" => { "7" => [true, 7.0], '"99"' => [true, 99.0], '"-2.5"' => [true, -2.5], "12abc" => [false, nil],
+                    "true" => [false, nil] },
+      "STRING" => { "true" => [true, "true"], "42" => [true, "42"], "1.0" => [true, "1"], "2.5" => [true, "2.5"],
+                    "2026-02-14" => [true, "2026-02-14"], "{a: 1}" => [false, nil], "~" => [false, nil] },
+      "JSON" => { "{a: 1}" => [true, '{"a":1}'], "[1, uni]" => [true, '[1,"uni"]'], "'{}'" => [true, "{}"],
+                  "~" => [true, nil] }
+    }
+    conversions.each do |type, values|
+      values.each do |yaml, result|
+        it "gives #{result} for a #{type} feature and #{yaml}" do
+          with_yaml_file("flagValues:\n  tofu: #{yaml}\n") do |interceptor|
+            expect(interceptor.intercepted_value(:tofu, nil, fs(type))).to eq(result)
+          end
+        end
       end
     end
+
+    it "overrides a JSON feature that a context reads" do
+      repo = FeatureHub::Sdk::FeatureHubRepository.new
+      repo.notify("features", [{ "id" => "1", "key" => "tofu", "version" => 1, "type" => "JSON", "value" => "{}" }])
+      with_yaml_file("flagValues:\n  tofu: {shop: omu&co}\n") do |interceptor|
+        repo.register_interceptor(interceptor)
+        expect(FeatureHub::Sdk::ClientContext.new(repo).json("tofu")).to eq("shop" => "omu&co")
+      end
+    end
+  end
+
+  it "ignores spaces around FEATUREHUB_LOCAL_YAML, and does not use an empty one" do
+    [" chago.yaml ", " "].zip(["chago.yaml", "featurehub-features.yaml"]).each do |setting, path|
+      allow(ENV).to receive(:fetch).with("FEATUREHUB_LOCAL_YAML", "featurehub-features.yaml").and_return(setting)
+      expect(FeatureHub::Sdk::LocalYamlFile.new.path).to eq(path)
+    end
+  end
+
+  it "notices a change of size within the same second" do
+    file = Tempfile.new(["featurehub-features", ".yaml"])
+    File.write(file.path, "flagValues:\n  tofu: uni\n")
+    time = File.mtime(file.path)
+    interceptor = described_class.new(filename: file.path, watch: true, watch_interval: 0.05)
+    File.write(file.path, "flagValues:\n  tofu: char-siu\n")
+    File.utime(time, time, file.path)
+    sleep(0.3)
+    expect(interceptor.intercepted_value(:tofu, nil, nil)).to eq([true, "char-siu"])
+  ensure
+    interceptor&.close
+    file&.unlink
   end
 end

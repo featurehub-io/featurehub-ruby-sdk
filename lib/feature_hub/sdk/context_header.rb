@@ -43,7 +43,8 @@ module FeatureHub
       end
 
       # How a value becomes a string (featurehub-protocol.yaml encoding.evaluation_context.wire_value),
-      # following JavaScript's String(): whole floats have no fraction (3.0 -> "3"), and times are UTC ISO-8601.
+      # following JavaScript's String(): whole floats have no fraction (3.0 -> "3"), and times are UTC
+      # ISO-8601 to the second.
       def wire_value(value)
         case value
         when Float
@@ -57,9 +58,9 @@ module FeatureHub
             value.to_s
           end
         when Time
-          value.utc.iso8601(3)
+          value.getutc.iso8601
         when DateTime
-          value.to_time.utc.iso8601(3)
+          value.to_time.getutc.iso8601
         else
           value.to_s
         end

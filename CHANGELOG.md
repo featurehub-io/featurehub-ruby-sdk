@@ -27,6 +27,50 @@ and format have not changed. The README no longer suggests a Redis Cluster clien
 stores) were never told of it.
 - fix: raw update listeners are given updates one at a time, in the order they arrived.
 
+Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0), so
+**client-evaluated features can give some users a different value than 2.2.0 did**:
+
+- fix: of several percentage rollouts, only the first was ever used. With 20% and then 30%, nobody was given the
+second value; now 30% of users are.
+- fix: date-time rules never matched. Dates and date-times are now read as ISO-8601, always in UTC, and compared to the
+second.
+- fix: versions were ordered alphabetically, so 1.10.0 was lower than 1.9.0. They now follow Semantic Versioning,
+pre-releases included, and "includes" and "excludes" accept ranges such as `^1.2.0` or `>=1.0.0 <2.0.0`.
+- fix: a value that made no sense for a rule, such as an invalid version or IP address, or a boolean or a number
+rather than a string, raised an error. It now does not match, "not equals" and "excludes" included.
+- "not equals" and "excludes" need all of a user's values to pass, where one was enough. Someone who is both `admin` and
+`viewer` is now excluded by "excludes admin".
+- numbers support only "equals", "not equals" and the greater and less comparisons; other conditions never match.
+- in regular expressions, `^` and `$` are the ends of the whole value, not of a line.
+- the `sem_version` gem is no longer a dependency.
+
+Connecting to FeatureHub:
+
+- fix: features removed from FeatureHub stayed in the repository until the process restarted. A full set of features now
+removes those it does not have. With several API keys, their features are one set, and raw update listeners are
+given them in one call.
+- fix: polling could keep the features of the previous context, or keep a response it could not read, as it sent their
+ETag again.
+- every 4xx response now stops polling or streaming for good, where only 400 and 404 stopped polling, and the next
+`build` started it again. `force_new_edge_service` starts a new connection.
+- the polling interval is always the one you set. It is no longer changed by a `Cache-Control` header.
+- fix: streaming ignored FeatureHub saying that an environment is stale, or that the connection has failed.
+- fix: a feature that did not say whether it was locked was treated as missing. A feature without a version or type is
+skipped, rather than raising an error.
+
+Local YAML files:
+
+- fix: a date in the file, such as `2026-01-31`, made all of it be ignored. It is now a string.
+- fix: `LocalYamlStore.new(repository, filename: "features.yaml")`, as in the README, loaded nothing.
+- fix: `LocalYamlValueInterceptor` gave a map or list as a Ruby object, so `json` raised an error. It is now JSON text, as
+from FeatureHub.
+- fix: `LocalYamlValueInterceptor` ignored a value of another type, even one that could be converted (`"true"` for a
+boolean, `42` for a string).
+- fix: `LocalYamlStore` gave its features a new id each time and version 1, so it could keep its value over FeatureHub's.
+Its features now have a fixed id for each key, and version 0. A key without a value is a string rather than JSON.
+- a file that cannot be read is logged as an error, if there is a logger. When watching, a change of size is noticed, and
+deleting the file removes its overrides.
+
 ## [2.1.1] - 2026-05-01
 
 - expose Feature Properties capability

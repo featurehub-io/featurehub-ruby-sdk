@@ -42,7 +42,7 @@ RSpec.describe FeatureHub::Sdk::ContextHeader do
   end
 
   it "formats values as JavaScript's String() does" do
-    expect(described_class.wire_value(Time.utc(2026, 11, 17, 2, 47, 28))).to eq("2026-11-17T02:47:28.000Z")
+    expect(described_class.wire_value(Time.utc(2026, 11, 17, 2, 47, 28.9r))).to eq("2026-11-17T02:47:28Z")
     expect(described_class.wire_value(Float::NAN)).to eq("NaN")
     expect(described_class.wire_value(-Float::INFINITY)).to eq("-Infinity")
     expect(described_class.wire_value(2)).to eq("2")

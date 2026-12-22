@@ -11,6 +11,7 @@ RSpec.describe FeatureHub::Sdk::Impl::ApplyFeature do
 
   before do
     allow(matcher).to receive(:find_matcher).and_return(s_matcher)
+    allow(s_matcher).to receive(:accepts?).and_return(true)
   end
 
   it "should always return false when an undefined context" do
@@ -156,31 +157,56 @@ RSpec.describe FeatureHub::Sdk::Impl::ApplyFeature do
     end
   end
 
-  it "should return false if the supplied value is nil, the attribute value has a value and its an equals comparison" do
-    # cond = instance_double(FeatureHub::Sdk::Impl::RolloutStrategyAttributeCondition)
-    # expect(cond).to receive(:equals?).and_return(true)
-    attr = instance_double(FeatureHub::Sdk::Impl::RolloutStrategyAttribute)
-    expect(attr).to receive(:field_name).and_return("userkey").at_least(:once)
-    expect(attr).to receive(:values).and_return("fred").at_least(:once) # only one thing needs to be nil
-    # expect(attr).to receive(:conditional).and_return(cond)
-    rs = instance_double(FeatureHub::Sdk::Impl::RolloutStrategy)
-    expect(rs).to receive(:attributes).and_return([attr])
+  describe "with real matchers" do
+    let(:registry) { FeatureHub::Sdk::Impl::MatcherRegistry.new }
 
-    expect(context).to receive(:get_attr).with("userkey").and_return([])
-    expect(apply.match_attribute(context, rs)).to eq(false)
-  end
+    def evaluate(attributes, *strategies)
+      calculator = FeatureHub::Sdk::Impl::Murmur3PercentageCalculator.new
+      strategies = strategies.map { |s| FeatureHub::Sdk::Impl::RolloutStrategy.new(JSON.parse(s.to_json)) }
+      described_class.new(calculator, registry)
+                     .apply(strategies, "ling", "fv1", FeatureHub::Sdk::ClientContext.new(nil, attributes))
+    end
 
-  it "should return true if the supplied and attribute value are null and the condition is equals" do
-    cond = instance_double(FeatureHub::Sdk::Impl::RolloutStrategyAttributeCondition)
-    expect(cond).to receive(:equals?).and_return(true)
-    attr = instance_double(FeatureHub::Sdk::Impl::RolloutStrategyAttribute)
-    expect(attr).to receive(:field_name).and_return("userkey").at_least(:once)
-    expect(attr).to receive(:values).and_return(nil).at_least(:once) # only one thing needs to be nil
-    expect(attr).to receive(:conditional).and_return(cond)
-    rs = instance_double(FeatureHub::Sdk::Impl::RolloutStrategy)
-    expect(rs).to receive(:attributes).and_return([attr])
+    def matches?(type, conditional, values, supplied)
+      attribute = { fieldName: "shop", type: type, conditional: conditional, values: values }
+      evaluate({ shop: supplied }, { id: "1", value: "x", attributes: [attribute] }).matched
+    end
 
-    expect(context).to receive(:get_attr).with("userkey").and_return([])
-    expect(apply.match_attribute(context, rs)).to eq(true)
+    it "should never match an attribute the context does not have" do
+      [nil, ["kwong pastry"]].each do |values|
+        %w[EQUALS NOT_EQUALS EXCLUDES].each do |conditional|
+          expect(matches?("STRING", conditional, values, nil)).to eq(false)
+        end
+      end
+    end
+
+    it "should give the second of two percentages its own share" do
+      split = Hash.new(0)
+      1000.times do |i|
+        applied = evaluate({ userkey: "orm#{i}" }, { id: "1", percentage: 200_000, value: "ling" },
+                           { id: "2", percentage: 300_000, value: "orm" })
+        split[applied.value] += 1
+      end
+      aggregate_failures do
+        expect(split["ling"]).to be_within(50).of(200)
+        expect(split["orm"]).to be_within(50).of(300)
+      end
+    end
+
+    it "should need every value for an exclusion, and one for anything else" do
+      aggregate_failures do
+        expect(matches?("STRING", "EXCLUDES", ["isaan"], ["isaan", "kohn kaen"])).to eq(false)
+        expect(matches?("STRING", "NOT_EQUALS", ["isaan"], ["isaan", "kohn kaen"])).to eq(false)
+        expect(matches?("STRING", "NOT_EQUALS", ["isaan"], ["chago", "kohn kaen"])).to eq(true)
+        expect(matches?("STRING", "EQUALS", ["isaan"], ["isaan", "kohn kaen"])).to eq(true)
+        expect(matches?("NUMBER", "NOT_EQUALS", [5], ["fwend", 6])).to eq(true)
+        expect(matches?("NUMBER", "NOT_EQUALS", [5], ["fwend"])).to eq(false)
+      end
+    end
+
+    it "should compare a date with today if the context has none" do
+      attribute = { fieldName: "now", type: "DATETIME", conditional: "GREATER", values: ["2000-01-01T00:00:00Z"] }
+      expect(evaluate({}, { id: "1", value: "x", attributes: [attribute] }).matched).to eq(true)
+    end
   end
 end

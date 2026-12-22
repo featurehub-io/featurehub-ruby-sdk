@@ -22,12 +22,12 @@ module FeatureHub
 
       def locked?
         fs = feature_state
-        exists?(fs) ? fs["l"] : false
+        fs["l"] || false
       end
 
       def exists?(top_feature = nil)
         fs = top_feature || feature_state
-        !(fs.empty? || fs["l"].nil?)
+        !fs.empty?
       end
 
       def present?

@@ -26,7 +26,7 @@ module FeatureHub
       def notify(status, data, source = "unknown")
         return unless status
 
-        if status.to_sym == :failed
+        if %i[failed failure].include?(status.to_sym)
           @ready = false
           return
         end
@@ -35,13 +35,19 @@ module FeatureHub
 
         case status.to_sym
         when :features
+          unless data.is_a?(Array)
+            @logger&.error("[featurehubsdk] ignored features from #{source} that are not a list")
+            return
+          end
+
+          data = data.select { |feature| valid_feature?(feature, source) }
           update_features(data)
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
           @ready = true
           notify_raw_listeners_async { |l| l.process_updates(data, source) }
           @logger&.debug("[featurehubsdk] full updates from #{source} are #{data}")
         when :feature
-          return if data.nil? || data["key"].nil?
+          return unless valid_feature?(data, source)
 
           update_feature(data)
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
@@ -118,9 +124,21 @@ module FeatureHub
         fs
       end
 
+      # Edge always sends a version and a type, and a feature is of no use without them
+      def valid_feature?(feature, source)
+        return true if feature.is_a?(Hash) && %w[key version type].none? { |field| feature[field].nil? }
+
+        @logger&.warn("[featurehubsdk] skipped a feature from #{source} without a key, version or type: #{feature}")
+        false
+      end
+
+      # This is every feature there is, so any others have gone
       def update_features(data)
-        data.each do |feature|
-          update_feature(feature)
+        data.each { |feature| update_feature(feature) }
+
+        keys = data.to_set { |feature| feature["key"].to_sym }
+        @features.to_a.each do |key, holder|
+          holder.update_feature_state(nil) if holder.exists? && !keys.include?(key)
         end
       end
 
@@ -147,16 +165,21 @@ module FeatureHub
       def update_feature(feature_state)
         key = feature_state["key"].to_sym
         holder = @features[key]
-        if !holder
+        unless holder
           @features[key] = FeatureHub::Sdk::FeatureStateHolder.new(key, self, feature_state)
-          return
-        elsif feature_state["version"] < holder.version
-          return
-        elsif feature_state["version"] == holder.version && feature_state["value"] == holder.value # rubocop:disable Lint/DuplicateBranch
           return
         end
 
-        holder.update_feature_state(feature_state)
+        holder.update_feature_state(feature_state) if replaces?(feature_state, holder)
+      end
+
+      # A server-evaluated feature changes value, but not version, with the context; and a store's feature can have
+      # the same version as FeatureHub's.
+      def replaces?(feature_state, holder)
+        return feature_state["version"] > holder.version if feature_state["version"] != holder.version
+
+        held = holder.feature_state
+        %w[value v id type].any? { |field| feature_state[field] != held[field] }
       end
     end
   end

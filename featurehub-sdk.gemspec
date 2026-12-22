@@ -39,7 +39,6 @@ Gem::Specification.new do |spec|
   spec.add_dependency "faraday-gzip"
   spec.add_dependency "ld-eventsource", ">= 2.5.1", "< 2.7.0"
   spec.add_dependency "murmurhash3", "~> 0.1.7"
-  spec.add_dependency "sem_version", "~> 2.0.0"
 
   # we will dynamically determine if redis is available
   spec.add_development_dependency "dalli", "~> 4"

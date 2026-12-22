@@ -263,6 +263,8 @@ config.repository.register_interceptor(
 
 Supported options: `:filename`, `:watch` (default: `false`), `:watch_interval` (seconds, default: `5`), `:logger`.
 
+A value is converted to the feature's type, so `"true"` overrides a boolean, `42` a string (as `"42"`), and a map or list a JSON feature (as JSON text). A value that cannot be converted, such as `hello` for a number, does not override the feature. Neither do values for features that do not exist, or that are locked.
+
 ## Offline / local-only mode with LocalYamlStore
 
 `LocalYamlStore` loads features from a YAML file directly into the repository, with no Edge connection required. It uses the same file format as `LocalYamlValueInterceptor`. This is useful for tests, CI environments, or services that manage their own feature state.
@@ -291,7 +293,9 @@ repository.feature("MY_FLAG").flag        # => true
 repository.value("SUBMIT_COLOR_BUTTON")   # => "green"
 ```
 
-The file path defaults to `featurehub-overrides.yaml` or the `FEATUREHUB_LOCAL_YAML` environment variable. Complex values (hashes, arrays) are serialised to a JSON string and stored as a `JSON` feature type.
+The file path defaults to the `FEATUREHUB_LOCAL_YAML` environment variable, or `featurehub-features.yaml`. Complex values (hashes, arrays) are serialised to a JSON string and stored as a `JSON` feature type. Pass `logger:` to be told why a file could not be read.
+
+If you also connect to FeatureHub, its features replace those from the file when they arrive.
 
 ## Caching feature state in Redis
 

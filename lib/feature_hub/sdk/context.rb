@@ -33,32 +33,32 @@ module FeatureHub
       end
 
       def user_key(value)
-        @attributes[ContextKeys::USERKEY] = [value]
+        @attributes[ContextKeys::USERKEY] = as_list(value)
         self
       end
 
       def session_key(value)
-        @attributes[ContextKeys::SESSION] = [value]
+        @attributes[ContextKeys::SESSION] = as_list(value)
         self
       end
 
       def country(value)
-        @attributes[ContextKeys::COUNTRY] = [value]
+        @attributes[ContextKeys::COUNTRY] = as_list(value)
         self
       end
 
       def device(value)
-        @attributes[ContextKeys::DEVICE] = [value]
+        @attributes[ContextKeys::DEVICE] = as_list(value)
         self
       end
 
       def platform(value)
-        @attributes[ContextKeys::PLATFORM] = [value]
+        @attributes[ContextKeys::PLATFORM] = as_list(value)
         self
       end
 
       def version(value)
-        @attributes[ContextKeys::VERSION] = [value]
+        @attributes[ContextKeys::VERSION] = as_list(value)
         self
       end
 
@@ -66,14 +66,10 @@ module FeatureHub
       def attribute_value(key, values)
         return self if key.nil? || key.to_s.empty?
 
-        if values.nil? || values.empty?
+        if values.nil? || (values.respond_to?(:empty?) && values.empty?)
           @attributes.delete(key.to_sym)
         else
-          @attributes[key.to_sym] = if values.is_a?(Array)
-                                      values
-                                    else
-                                      [values]
-                                    end
+          @attributes[key.to_sym] = as_list(values)
         end
 
         self
@@ -102,12 +98,8 @@ module FeatureHub
       end
 
       def default_percentage_key
-        key = @attributes[ContextKeys::SESSION] || @attributes[ContextKeys::USERKEY]
-        if key.nil? || key.empty?
-          nil
-        else
-          key[0]
-        end
+        key = [ContextKeys::SESSION, ContextKeys::USERKEY].map { |name| get_attr(name) }.find { |values| !values.empty? }
+        key&.map { |value| ContextHeader.wire_value(value) }&.join(",")
       end
 
       def enabled?(key)
@@ -159,6 +151,12 @@ module FeatureHub
 
       def build_sync
         self
+      end
+
+      private
+
+      def as_list(value)
+        value.is_a?(Array) ? value : [value]
       end
     end
 

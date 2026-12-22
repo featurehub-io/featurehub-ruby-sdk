@@ -14,6 +14,7 @@ module FeatureHub
 
         @url = "#{edge_url}features/#{api_keys[0]}"
         @sse_client = nil
+        @stopped = false
         @context = nil
       end
 
@@ -36,10 +37,9 @@ module FeatureHub
       private
 
       def close_connection
-        return if @sse_client.nil?
-
-        @sse_client.close
+        client = @sse_client
         @sse_client = nil
+        client&.close
       end
 
       def stop
@@ -57,34 +57,45 @@ module FeatureHub
 
       def start_streaming
         @logger&.debug("streaming from #{@url}")
-        # we can get an error before returning the new() function and get a race condition on the close
-        must_close = false
         @sse_client = SSE::Client.new(@url) do |client|
-          client.on_event do |event|
-            json_data = JSON.parse(event.data)
-
-            if event.type == "config"
-              process_config(json_data)
-            else
-              @repository.notify(event.type, json_data, "streaming")
-            end
-          end
-          client.on_error do |error|
-            if error.is_a?(SSE::Errors::HTTPStatusError) && (error.status == 404)
-              @repository.notify("failure", nil, "streaming")
-              close
-              must_close = true
-            end
-          end
+          client.on_event { |event| process_event(event) }
+          client.on_error { |error| process_error(error) }
         end
 
-        return unless must_close
-
-        close # try again
+        # the client runs in its own thread, so it can be told to stop before new() returns it
+        close_connection if @stopped
       end
 
+      def process_event(event)
+        case event.type.to_sym
+        when :features, :feature, :delete_feature
+          @repository.notify(event.type, JSON.parse(event.data), "streaming")
+        when :failure
+          fail_permanently("FeatureHub reported a failure")
+        when :config
+          process_config(JSON.parse(event.data))
+        end
+      end
+
+      # A 4xx means the key is not accepted, and asking again will not change that. The client retries anything else.
+      def process_error(error)
+        return unless error.is_a?(SSE::Errors::HTTPStatusError) && (400..499).cover?(error.status)
+
+        fail_permanently("API key rejected with status #{error.status}")
+      end
+
+      def fail_permanently(reason)
+        @logger&.error("featurehub: #{reason}, stopping streaming")
+        @repository.notify("failure", nil, "streaming")
+        stop
+      end
+
+      # The key alone means these are the last features there will be, whatever its value
       def process_config(json_data)
-        stop if json_data["edge.stale"]
+        return unless json_data.is_a?(Hash) && json_data.key?("edge.stale")
+
+        @logger&.warn("featurehub: the environment is stale, so its features will not be updated again")
+        stop
       end
     end
   end

@@ -45,6 +45,8 @@ module FeatureHub
       def context_change(new_header)
         return if new_header == @context
 
+        # the ETag is of the features for the old context
+        @etag = nil
         @context = new_header
         @sha_context = ContextHeader.context_sha(@context)
 
@@ -97,6 +99,7 @@ module FeatureHub
 
       # rubocop:disable Naming/AccessorMethodName
       def get_updates
+        context = @context
         url = determine_request_url
         headers = {
           accept: "application/json",
@@ -104,7 +107,7 @@ module FeatureHub
           "X-SDK-Version": FeatureHub::Sdk::VERSION
         }
 
-        headers["x-featurehub"] = @context unless @context.nil? || @context.empty?
+        headers["x-featurehub"] = context unless context.nil? || context.empty?
         headers["if-none-match"] = @etag unless @etag.nil?
 
         @logger&.debug("polling for #{url}")
@@ -112,14 +115,15 @@ module FeatureHub
           resp = @conn.get url, {}, headers
           case resp.status
           when 200
-            success(resp)
+            success(resp, context)
           when 236
+            success(resp, context)
             stopped_task
-            success(resp)
-          when 404, 400 # no such key
+          when 400..499 # the key is not accepted, and asking again will not change that
             @repository.notify("failed", nil, "polling")
-            cancel_task
-            @logger&.error("featurehub: key does not exist, stopping polling")
+            @cancel = true
+            stopped_task
+            @logger&.error("featurehub: API key rejected with status #{resp.status}, stopping polling")
           when 503 # dacha busy
             @logger&.debug("featurehub: dacha is busy, trying again")
           else
@@ -134,31 +138,28 @@ module FeatureHub
 
       # rubocop:enable Naming/AccessorMethodName
 
-      def success(resp)
+      def success(resp, context)
+        features = features_of(JSON.parse(resp.body))
+        # the context changed while waiting, so another request is on its way for the new one
+        return if context != @context
+
+        @repository.notify("features", features, "polling")
+        # only once the features are in use, or the server would keep replying that nothing has changed
         @etag = resp.headers["etag"]
-
-        check_interval_change(resp.headers["cache-control"]) if resp.headers["cache-control"]
-
-        process_results(JSON.parse(resp.body))
       end
 
-      def process_results(data)
-        data.each do |environment|
-          @repository.notify("features", environment["features"], "polling") if environment
+      # The features of every environment (there is one for each API key) are together the full set
+      def features_of(environments)
+        raise "the response is not a list of environments" unless environments.is_a?(Array)
+
+        environments.compact.flat_map do |environment|
+          raise "the response has an invalid environment" unless environment.is_a?(Hash)
+
+          features = environment["features"] || []
+          raise "the response has an environment whose features are not a list" unless features.is_a?(Array)
+
+          features
         end
-      end
-
-      def check_interval_change(cache_control_header)
-        found = cache_control_header.scan(/max-age=(\d+)/)
-
-        return if @task.nil? || found.empty? || found[0].empty?
-
-        new_interval = found[0][0].to_i
-
-        return unless new_interval.positive? && new_interval != @interval
-
-        @interval = new_interval
-        @task.execution_interval = @interval
       end
 
       def determine_request_url

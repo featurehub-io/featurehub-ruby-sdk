@@ -139,7 +139,7 @@ RSpec.describe FeatureHub::Sdk::Impl::StrategyMatcher do
     equals("EQUALS", [4, 7], "5", false)
     equals("INCLUDES", [4, 7], "5", false)
     equals("NOT_EQUALS", [23, 100_923], "5", true)
-    equals("EXCLUDES", [23, 100_923], "5", true)
+    equals("EXCLUDES", [23, 100_923], "5", false) # not a comparison of numbers, so it never matches
     equals("NOT_EQUALS", [5], "5", false)
     equals("GREATER", [2, 4], "5", true)
     equals("GREATER_EQUALS", [2, 5], "5", true)
@@ -153,7 +153,7 @@ RSpec.describe FeatureHub::Sdk::Impl::StrategyMatcher do
   end
 
   it "tests datetimes correctly" do
-    @field_type = "DATE_TIME"
+    @field_type = "DATETIME"
     # // test equals
     equals("EQUALS", ["2019-01-01T01:01:01Z", "2019-02-01T01:01:01Z"],
            "2019-02-01T01:01:01Z", true)
@@ -195,5 +195,75 @@ RSpec.describe FeatureHub::Sdk::Impl::StrategyMatcher do
     equals("ENDS_WITH", [":01Z"], "2017-03-06T01:01:01Z", true)
     equals("ENDS_WITH", ["03", "2017", "01:01"], "2017-03-06T01:01:01Z", false)
     equals("ENDS_WITH", ["rubbish"], "2017-03-06T01:01:01Z", false)
+  end
+
+  it "does not match, or raise for, a value that makes no sense for the type" do
+    { "SEMANTIC_VERSION" => ["1.2.3"], "IP_ADDRESS" => ["10.0.0.0/8"], "NUMBER" => [5], "BOOLEAN" => [true],
+      "DATE" => ["2026-01-01"], "DATETIME" => ["2026-01-01T00:00:00Z"] }.each do |type, values|
+      @field_type = type
+      [nil, "", "kwong pastry", "\xff", :chago, "::1", "300.1.1.1"].each do |supplied|
+        %w[EQUALS NOT_EQUALS GREATER INCLUDES EXCLUDES REGEX].each { |cond| equals(cond, values, supplied, false) }
+      end
+    end
+  end
+
+  it "ignores strategy values that make no sense for the type" do
+    @field_type = "SEMANTIC_VERSION"
+    equals("EQUALS", ["fwend", nil, "1.2.3"], "1.2.3", true)
+    @field_type = "IP_ADDRESS"
+    equals("EQUALS", ["fwend", nil, "10.0.0.0/8"], "10.1.1.1", true)
+    equals("NOT_EQUALS", ["fwend", "10.0.0.0/8"], "192.168.1.1", false) # it cannot be told what is excluded
+    @field_type = "STRING"
+    equals("REGEX", ["(", "^pa"], "pastry", true)
+    equals("REGEX", ["("], "pastry", false)
+  end
+
+  it "accepts real numbers and booleans" do
+    @field_type = "NUMBER"
+    equals("EQUALS", [5], 5, true)
+    equals("GREATER", ["2.5"], 3.0, true)
+    @field_type = "BOOLEAN"
+    equals("EQUALS", ["true"], true, true)
+    equals("NOT_EQUALS", [true], false, true)
+  end
+
+  it "matches text from a request, which is binary" do
+    @field_type = "STRING"
+    equals("STARTS_WITH", ["กรณ์"], "กรณ์นภัส".b, true)
+    equals("REGEX", ["นภัส$"], "กรณ์นภัส".b, true)
+  end
+
+  it "orders versions by number" do
+    @field_type = "SEMANTIC_VERSION"
+    equals("GREATER", ["1.9.0"], "1.10.0", true)
+    equals("LESS", ["1.10.0"], "1.10.0-beta.2", true)
+    equals("LESS", ["1.0.0-beta.10"], "1.0.0-beta.2", true)
+    equals("INCLUDES", ["^1.2.0"], "1.3.0", true)
+    equals("EXCLUDES", ["1.x || >=3.0.0"], "2.0.0", true)
+  end
+
+  describe "with the machine in another time zone" do
+    around do |example|
+      zone = ENV.fetch("TZ", nil)
+      ENV["TZ"] = "Asia/Bangkok"
+      example.run
+    ensure
+      ENV["TZ"] = zone
+    end
+
+    # rollout-strategies.yaml matchers.utc_vectors
+    it "reads date-times as UTC" do
+      @field_type = "DATETIME"
+      equals("EQUALS", ["2021-05-05T10:00:00Z"], "2021-05-05T10:00:00", true)
+      equals("EQUALS", ["2021-05-05T10:00:00"], "2021-05-05T10:00:00Z", true)
+      equals("GREATER", ["2021-05-05T10:00:00Z"], "2021-05-05T10:00:01.5", true)
+      equals("EQUALS", ["2021-05-05T10:00:00Z"], "2021-05-05 10:00:00Z", false)
+      equals("EQUALS", ["2021-05-05T10:00:00Z"], Time.new(2021, 5, 5, 17, 0, 0, "+07:00"), true)
+      @field_type = "DATE"
+      equals("EQUALS", ["2020-06-15"], "2020-06-15T23:30:00", true)
+      equals("EQUALS", ["2020-06-15"], "2020-06-16T05:00:00+07:00", true)
+      equals("EQUALS", ["2020-06-15"], Date.new(2020, 6, 15), true)
+      equals("EQUALS", ["2020-06-15"], 1_592_179_200_000, false)
+    end
   end
 end

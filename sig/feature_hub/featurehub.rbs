@@ -150,7 +150,7 @@ module FeatureHub
     class LocalYamlStore < RawUpdateFeatureListener
       SOURCE: String
 
-      def initialize: (repository: FeatureHubRepository, ?filename: String?) -> void
+      def initialize: (FeatureHubRepository repository, ?String? path, ?filename: String?, ?logger: untyped) -> void
     end
 
     class SharedSessionStore < RawUpdateFeatureListener
@@ -414,6 +414,8 @@ module FeatureHub
     end
 
     class StrategyMatcher
+      def accepts?: (untyped supplied_value) -> bool
+
       def match: (supplied_value: String, attr: RolloutStrategyAttribute) -> bool
     end
 

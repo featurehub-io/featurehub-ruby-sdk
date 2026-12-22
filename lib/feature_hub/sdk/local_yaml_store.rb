@@ -1,8 +1,9 @@
 # frozen_string_literal: true
 
-require "yaml"
+require "digest"
 require "json"
 require "securerandom"
+require_relative "local_yaml_file"
 
 module FeatureHub
   module Sdk
@@ -19,32 +20,25 @@ module FeatureHub
     class LocalYamlStore < RawUpdateFeatureListener
       SOURCE = "local-yaml"
 
-      def initialize(repository, filename = nil)
+      # The file can be given as either argument
+      def initialize(repository, path = nil, filename: nil, logger: nil)
         super()
         @environment_id = SecureRandom.uuid
-        yaml_file = filename || ENV.fetch("FEATUREHUB_LOCAL_YAML", "featurehub-features.yaml")
-        features = load_features(yaml_file)
-        repository.notify("features", features, SOURCE) if features
+        values = LocalYamlFile.new(filename || path, logger).flag_values
+        return if values.nil?
+
+        repository.notify("features", values.map { |key, value| build_feature_state(key, value) }, SOURCE)
       end
 
       private
 
-      def load_features(yaml_file)
-        return nil unless File.exist?(yaml_file)
-
-        data = YAML.safe_load(File.read(yaml_file))
-        flag_values = data&.fetch("flagValues", {}) || {}
-        flag_values.map { |key, value| build_feature_state(key.to_s, value) }
-      rescue StandardError
-        nil
-      end
-
+      # The id is always the same for a key, and version 0 gives way to any version from FeatureHub
       def build_feature_state(key, value)
         {
-          "id" => SecureRandom.uuid,
+          "id" => Digest::SHA256.hexdigest(key)[0, 8],
           "key" => key,
           "l" => false,
-          "version" => 1,
+          "version" => 0,
           "type" => feature_type(value),
           "value" => cast_value(value),
           "environmentId" => @environment_id
@@ -55,16 +49,18 @@ module FeatureHub
         case value
         when true, false then FeatureValueType::BOOLEAN
         when Integer, Float then FeatureValueType::NUMBER
-        when String then FeatureValueType::STRING
-        else FeatureValueType::JSON
+        when Hash, Array then FeatureValueType::JSON
+        else FeatureValueType::STRING
         end
       end
 
       def cast_value(value)
-        return value.to_f if value.is_a?(Integer) || value.is_a?(Float)
-        return value.to_json if value.is_a?(Hash) || value.is_a?(Array)
-
-        value
+        case value
+        when true, false, nil then value
+        when Integer, Float then value.to_f
+        when Hash, Array then value.to_json
+        else LocalYamlFile.text(value)
+        end
       end
     end
   end
