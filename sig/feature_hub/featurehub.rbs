@@ -248,6 +248,8 @@ module FeatureHub
 
       def settled_revision: -> Integer?
 
+      def feature_hub_features: -> Array[FeatureState]?
+
       def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
     end
 

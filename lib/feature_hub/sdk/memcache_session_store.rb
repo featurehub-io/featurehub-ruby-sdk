@@ -75,6 +75,16 @@ module FeatureHub
         [features, sha] unless sha == @last_sha
       end
 
+      # Any process may have to write an evicted item again, including the features it only had from Memcache
+      def remember(features, sha)
+        super
+        @known_features = features
+      end
+
+      def base_when_empty
+        @known_features
+      end
+
       def exchange
         json, cas = @client.get_cas(item_key)
         stored = parse(json)

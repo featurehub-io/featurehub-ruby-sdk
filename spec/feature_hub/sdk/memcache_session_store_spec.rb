@@ -522,15 +522,78 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       expect(stored_versions).to eq("ling" => 2, "orm" => 1)
     end
 
-    it "keeps the features the repository had before it was created" do
+    # feature-store.yaml conformance: memcache-follows-first
+    it "writes FeatureHub's full set over the stored one if it came first" do
       repository.notify("features", [feature("ling", 2), orm], "streaming")
       seed([ling, tofu])
       store
       aggregate_failures do
         expect(repository.feature("ling_key").version).to eq(2)
         expect(repository.feature("orm_key")).to be_exists
-        expect(repository.feature("tofu_key")).to be_exists
+        expect(repository.feature("tofu_key")).not_to be_exists
+        expect(stored_versions).to eq("ling" => 2, "orm" => 1)
       end
+    end
+
+    it "removes what a full set that arrives during the first read leaves out" do
+      seed([ling, tofu])
+      before_next_delivery { repository.notify("features", [feature("ling", 2), orm], "streaming") }
+      store
+      expect(stored_versions).to eq("ling" => 2, "orm" => 1)
+      expect(repository.feature("tofu_key")).not_to be_exists
+    end
+
+    it "writes a full set, an update and a deletion that arrive during the first read" do
+      seed([ling])
+      before_next_delivery do
+        repository.notify("features", [feature("ling", 2), orm], "streaming")
+        repository.notify("feature", tofu, "streaming")
+        repository.notify("delete_feature", orm, "streaming")
+      end
+      store
+      expect(stored_versions).to eq("ling" => 2, "tofu" => 1)
+      expect(repository.feature("orm_key")).not_to be_exists
+    end
+
+    it "does not write a YAML file's features when what was stored has gone" do
+      repository.notify("features", [feature("chago", 0)], "local-yaml")
+      store
+      store.process_update(ling, "streaming")
+      expect(stored).to be_nil
+    end
+
+    it "takes the stored features if FeatureHub has sent only some, or none, of its own" do
+      repository.notify("features", [feature("chago", 0)], "local-yaml")
+      seed([ling])
+      store
+      expect(repository.feature("ling_key")).to be_exists
+      expect(stored).to eq([ling])
+    end
+
+    # feature-store.yaml conformance: memcache-featurehub-only
+    it "does not write features from other stores" do
+      seed([ling])
+      store
+      %w[local-yaml local-yaml-store redis-store memcache-store].each do |source|
+        repository.notify("features", [feature("chago", 0), feature("ling", 9)], source)
+        repository.notify("feature", feature("orm", 9), source)
+        repository.notify("delete_feature", ling, source)
+      end
+      expect(stored).to eq([ling])
+    end
+
+    it "carries on if the store is unreachable when FeatureHub's full set came first" do
+      repository.notify("features", [ling], "streaming")
+      calls = 0
+      allow_any_instance_of(described_class).to receive(:exchange) { raise IOError, "offline" }
+      allow_any_instance_of(described_class).to receive(:read_changes) do
+        calls += 1
+        raise IOError, "offline"
+      end
+      store
+      expect(calls).to be_positive
+      expect(logger).to have_received(:error).with(/unable to read features/).at_least(:once)
+      expect(repository.feature("ling_key")).to be_exists
     end
 
     it "gives the repository what a write merged from another process" do

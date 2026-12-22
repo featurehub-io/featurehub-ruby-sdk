@@ -7,6 +7,10 @@ module FeatureHub
   module Sdk
     # the core implementation of a feature repository
     class FeatureHubRepository < InternalFeatureRepository
+      # Updates from any other source are FeatureHub's
+      YAML_SOURCES = %w[local-yaml local-yaml-store].freeze
+      STORE_SOURCES = (%w[redis-store memcache-store] + YAML_SOURCES).freeze
+
       attr_reader :features
 
       def initialize(apply_features = nil, logger = nil)
@@ -17,6 +21,7 @@ module FeatureHub
         # Updates are applied, and queued for the raw listeners, one at a time
         @update_lock = Monitor.new
         @revision = 0
+        @feature_hub_set = false
         @deliveries = 0
         @features = {}
         @ready = false
@@ -34,6 +39,11 @@ module FeatureHub
       # Identifies what the repository holds, once its raw update listeners have been given all of it; until then, nil
       def settled_revision
         @update_lock.synchronize { @revision if deliveries.zero? }
+      end
+
+      # The features held, if FeatureHub has sent a full set of them; otherwise nil
+      def feature_hub_features
+        @update_lock.synchronize { extract_feature_state if @feature_hub_set }
       end
 
       # Gives the repository a full set that was read while it had this revision. Returns false, having changed nothing,
@@ -116,6 +126,8 @@ module FeatureHub
 
           data = data.select { |feature| valid_feature?(feature, source) }
           update_features(data)
+          # another process's features, from a shared store, came from FeatureHub too, but a file's did not
+          @feature_hub_set = !STORE_SOURCES.include?(source) || (@feature_hub_set && !YAML_SOURCES.include?(source))
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
           @ready = true
           notify_raw_listeners_async { |l| l.process_updates(data, source) }
