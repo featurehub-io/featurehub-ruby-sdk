@@ -36,6 +36,8 @@ header.
 
 - fix: building a context that has the same attributes as the one before left the repository not ready. It now waits for
 the features if they are being fetched, and asks again if they could not be.
+- fix: `build` waits for no longer than `FEATUREHUB_POLLING_REQ_TIMEOUT` in all, and stops waiting when the config is
+closed. If the context is changed again meanwhile, it waits for the newest one's features.
 - fix: a context value that is not marked as UTF-8, as in a Rack header, is taken to be UTF-8.
 
 Redis and Memcache stores:

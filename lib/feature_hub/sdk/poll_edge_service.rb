@@ -36,6 +36,8 @@ module FeatureHub
         @last_request = nil
         # held while fetching a context's features, or starting to poll
         @request_lock = Monitor.new
+        # an event for each caller waiting for a context's features, set when it need not wait any longer
+        @waiting = []
 
         generate_url
       end
@@ -57,16 +59,19 @@ module FeatureHub
         end
       end
 
+      # Waits for the context's features, or those of a newer one if it changes again meanwhile. It returns sooner if
+      # the request fails, this is closed, or it has waited as long as a request may take; features that arrive after
+      # that limit are still used.
       def context_change(new_header)
         changed = use_context(new_header)
         return if !changed && @context_loaded
 
         # none has ended yet for a new context
         last_request = changed ? nil : @last_request
-        @request_lock.synchronize do
-          # whoever else asked for the same context may have made the request meanwhile, even if it failed
-          fetch_context unless @context_loaded || @stopped || !@last_request.equal?(last_request)
-        end
+        # this is a listener, called while making a request, which would never end if this waited for it
+        return fetch_newest(last_request, @cancel) if @request_lock.mon_owned?
+
+        wait_while { |closed| fetch_newest(last_request, closed) }
       end
 
       def current_context?(header)
@@ -83,6 +88,38 @@ module FeatureHub
       end
 
       private
+
+      # Does the work in a thread, as a request cannot be given up part way. The block is given whether this was already
+      # closed.
+      def wait_while
+        finished = Concurrent::Event.new
+        closed = @task_lock.synchronize do
+          @waiting << finished
+          @cancel
+        end
+        Thread.new do
+          yield closed
+        rescue StandardError => e
+          @logger&.error("featurehub: unable to fetch the features of a context: #{e.message}")
+        ensure
+          finished.set
+        end
+        finished.wait(@timeout)
+      ensure
+        @task_lock.synchronize { @waiting.delete(finished) }
+      end
+
+      # Until a request for the newest context has ended, since the one given. Whoever else is waiting may make it.
+      def fetch_newest(last_request, closed)
+        loop do
+          @request_lock.synchronize do
+            ended = @last_request && !@last_request.equal?(last_request)
+            return if @context_loaded || ended || @stopped || (@cancel && !closed)
+
+            fetch_context
+          end
+        end
+      end
 
       # Once closed, it fetches the features but does not start polling again
       def fetch_context
@@ -144,7 +181,10 @@ module FeatureHub
       end
 
       def cancel_task
-        @task_lock.synchronize { @cancel = true }
+        @task_lock.synchronize do
+          @cancel = true
+          @waiting.each(&:set)
+        end
         shutdown_task
       end
 
@@ -165,6 +205,7 @@ module FeatureHub
       # rubocop:disable Naming/AccessorMethodName
       def get_updates
         context, etag, url = @context_lock.synchronize { [@context, @etag, determine_request_url] }
+        already_closed = @cancel
         headers = {
           accept: "application/json",
           "X-SDK": "Ruby",
@@ -177,6 +218,9 @@ module FeatureHub
         @logger&.debug("polling for #{url}")
         begin
           resp = @conn.get url, {}, headers
+          # there may be another connection by now, whose features these would replace
+          return if @cancel && !already_closed
+
           case resp.status
           when 200
             success(resp, context)

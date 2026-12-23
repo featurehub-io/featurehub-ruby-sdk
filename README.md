@@ -49,7 +49,7 @@ default/71ed3c04-122b-4312-9ea8-06b2b8d6ceac/fsTmCrcZZoGyl56kPHxfKAkbHrJ7xZMKO3d
 There are two key types — Server Evaluated and Client Evaluated. More detail [here](https://docs.featurehub.io/#_client_and_server_api_keys).
 
 - **Client Evaluated** keys (contain `*`) send full rollout strategy data to the SDK and evaluate strategies locally, per request. Intended for secure server-side environments such as microservices.
-- **Server Evaluated** keys evaluate on the server side. Suitable for insecure clients or environments where you evaluate one user per connection.
+- **Server Evaluated** keys evaluate on the server side. Suitable for insecure clients, or a process that acts for a single user. **A server-evaluated key is for one user, one config and one context: never, ever more.** A server that handles many users needs a client-evaluated key.
 
 ### 2. Create FeatureHub config
 
@@ -173,7 +173,9 @@ if ctx.feature("FEATURE_TITLE_TO_UPPERCASE").flag
 end
 ```
 
-With a server-evaluated key, the SDK holds the features of one context at a time: those of the last one built. A context whose request failed, or that was built before another, has no features (`set?` is false, and values are `nil`) until it is built again. To serve several users at once, as most web applications do, use a client-evaluated key.
+> **With a server-evaluated key, use one user, one config and one context: never, ever more.** A server that handles many users, as most web applications do, needs a client-evaluated key.
+
+That user's attributes may change: set them and call `build` again, which waits for the new features, for up to `FEATUREHUB_POLLING_REQ_TIMEOUT` (12 seconds by default). Features that arrive later are still used. If the attributes change again while `build` is waiting, it waits for the newest ones' features. Until they arrive, or if the request fails, features read through the context are not set (`set?` is false, and values are `nil`) and `config.repository.ready?` is false. If another user signs in, close the config and create a new one.
 
 #### Well-known context attributes
 

@@ -28,7 +28,7 @@ module FeatureHub
 
       def close
         @closed = true
-        @cancel = true
+        super
       end
 
       def active

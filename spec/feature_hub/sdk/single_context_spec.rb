@@ -43,13 +43,17 @@ RSpec.describe "the features of a server-evaluated context" do
         ling.build
       end
 
-      it "are not given to one whose request has not been answered" do
+      # conformance: direct-context-change
+      it "are not given to one whose request has not been answered, for which build waits" do
         answer[:gate] = Queue.new
         building = Thread.new { orm.build }
         wait_until { edge.requests.size == 2 }
         expect([orm.string("shop"), ling.string("shop")]).to eq([nil, "for userkey=ling"])
+        expect(config.repository).not_to be_ready
+        expect(building.join(0.1)).to be_nil
         answer[:gate] << true
         building.join
+        expect(config.repository).to be_ready
         expect([orm.string("shop"), ling.string("shop")]).to eq(["for userkey=orm", nil])
       end
 
