@@ -347,7 +347,8 @@ RSpec.describe "connecting to FeatureHub" do
         context.user_key("orm").build
         status[:is] = 200
         value[:is] = "orm"
-        expect([context.string("shop"), requests.size]).to eq(["ling", 2])
+        # those held are the other context's
+        expect([context.string("shop"), requests.size]).to eq([nil, 2])
         clock[:at] += 30
         expect([context.string("not held"), requests.size, config.repository.ready?]).to eq([nil, 3, true])
         expect([context.string("shop"), requests.size]).to eq(["orm", 3])

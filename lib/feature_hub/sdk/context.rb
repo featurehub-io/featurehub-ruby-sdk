@@ -212,11 +212,12 @@ module FeatureHub
 
       def build
         edge = connection
-        return self unless edge
-
         new_header = ContextHeader.x_featurehub_header(@attributes)
 
-        if @old_header.nil? && new_header.empty?
+        if edge.nil?
+          # it is closed, so the features held are not this context's unless it is the last one's
+          @old_header = new_header
+        elsif @old_header.nil? && new_header.empty? && !another_context?(edge)
           edge.poll
         else
           change_context(edge, new_header)
@@ -231,15 +232,24 @@ module FeatureHub
 
       def feature(key)
         EdgeService.refresh(connection, @logger)
-        super
+        state = super
+        return state unless @repo.respond_to?(:loaded_for?)
+
+        # as it was last built
+        ContextFeatureState.new(key, @repo, state, self) { @repo.loaded_for?(@old_header.to_s) }
       end
 
       private
 
+      def another_context?(edge)
+        edge.respond_to?(:current_context?) && !edge.current_context?("")
+      end
+
       def change_context(edge, new_header)
-        # another context, or this one before, may have asked for the same
-        current = edge.respond_to?(:current_context?) && edge.current_context?(new_header)
-        return if new_header == @old_header && edge.equal?(@told) && !current
+        # another context may have asked for the same since, or for its own
+        knows_context = edge.respond_to?(:current_context?)
+        current = knows_context && edge.current_context?(new_header)
+        return if !knows_context && new_header == @old_header && edge.equal?(@told)
 
         # raises if the context cannot be used, before anything has changed
         edge.check_context(new_header) if edge.respond_to?(:check_context)

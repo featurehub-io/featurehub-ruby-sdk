@@ -107,6 +107,9 @@ only one. There is now one connection, however many threads start it.
 `config.force_new_edge_service` uses the new connection. An edge service that has been closed stays closed.
 - fix: with a server-evaluated key, threads building the same context at the same moment each repeated its request if it
 failed. They now share the one request, and building the context again makes another.
+- fix: with a server-evaluated key, a context could be given another one's values: when its own request failed or had
+not been answered, or when another context had been built since. A context is now given only the features fetched for
+it, and otherwise they are not set, so your defaults apply. Building it again fetches its own.
 - fix: a stream closed while connecting, or waiting to retry, could stay open.
 - fix: an Edge URL that ended with more than one slash was not found.
 - fix: streaming ignored FeatureHub saying that an environment is stale, or that the connection has failed.

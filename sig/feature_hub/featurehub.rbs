@@ -219,6 +219,10 @@ module FeatureHub
       def apply: (strategies: Array[RolloutStrategy], key: String, feature_id: String, context: ClientContext) -> Applied
 
       def notify: (status: String, data: FeatureState, ?source: String) -> void
+
+      def load_for: (String header) { () -> void } -> void
+
+      def loaded_for?: (String header) -> bool
     end
 
     class FeatureHubRepository < InternalFeatureRepository

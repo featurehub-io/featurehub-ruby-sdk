@@ -213,7 +213,7 @@ module FeatureHub
           # the context changed while waiting, so another request is on its way for the new one
           return if context != @context
 
-          @repository.notify("features", features, "polling")
+          notify_features("features", features, "polling", context)
           @context_loaded = true
           # only once the features are in use, or the server would keep replying that nothing has changed
           @etag = resp.headers["etag"]

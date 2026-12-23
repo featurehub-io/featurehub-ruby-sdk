@@ -27,6 +27,14 @@ module FeatureHub
       # Called when a feature is asked for: only passive polling does anything
       def refresh_if_stale; end
 
+      # Gives the repository a context's features. An application's own repository need not know about contexts.
+      def notify_features(type, features, source, context)
+        return @repository.notify(type, features, source) unless @repository.respond_to?(:load_for)
+
+        @repository.load_for(context.to_s) { @repository.notify(type, features, source) }
+      end
+      private :notify_features
+
       # An application's own edge service need not be one of these. If it fails, the features held are used.
       def self.refresh(edge, logger = nil)
         edge.refresh_if_stale if edge.respond_to?(:refresh_if_stale)

@@ -173,6 +173,8 @@ if ctx.feature("FEATURE_TITLE_TO_UPPERCASE").flag
 end
 ```
 
+With a server-evaluated key, the SDK holds the features of one context at a time: those of the last one built. A context whose request failed, or that was built before another, has no features (`set?` is false, and values are `nil`) until it is built again. To serve several users at once, as most web applications do, use a client-evaluated key.
+
 #### Well-known context attributes
 
 | Method | ContextKey |

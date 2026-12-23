@@ -114,8 +114,10 @@ RSpec.describe "one connection" do
       server_config.use_polling_edge_service(30)
       context = server_config.new_context.user_key("orm").build
       server_config.close
-      context.user_key("ling").build
       expect(context.string("shop")).to eq("ling")
+      context.user_key("ling").build
+      # those held are the other context's
+      expect(context.string("shop")).to be_nil
       expect(opened.size).to eq(1)
     end
 

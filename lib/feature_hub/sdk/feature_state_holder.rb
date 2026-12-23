@@ -145,5 +145,24 @@ module FeatureHub
         state["value"]
       end
     end
+
+    # A feature as a server-evaluated context sees it: missing, unless the features held are that context's
+    class ContextFeatureState < FeatureStateHolder
+      # The block returns whether they are
+      def initialize(key, repo, parent_state, ctx, &held)
+        super(key, repo, nil, parent_state, ctx)
+        @held = held
+      end
+
+      def top_feature_state
+        # read before asking, as another context's could replace it in between
+        state = @parent_state.feature_state
+        FeatureStateHolder.new(@key, @repo, @held.call ? state : nil)
+      end
+
+      def phantom?
+        !exists?
+      end
+    end
   end
 end

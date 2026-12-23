@@ -116,7 +116,9 @@ module FeatureHub
 
       def process_event(event)
         case event.type.to_sym
-        when :features, :feature, :delete_feature
+        when :features
+          notify_features(event.type, JSON.parse(event.data), "streaming", nil)
+        when :feature, :delete_feature
           @repository.notify(event.type, JSON.parse(event.data), "streaming")
         when :failure
           fail_permanently("FeatureHub reported a failure")

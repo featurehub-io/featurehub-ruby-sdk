@@ -25,6 +25,8 @@ module FeatureHub
         @deliveries = 0
         @features = {}
         @ready = false
+        # the header of the context whose features these are; nil if no connection has given any
+        @loaded_for = nil
         @logger = logger
         @connection_listeners = []
         @connection_events = []
@@ -73,6 +75,18 @@ module FeatureHub
       # Called when there is a new connection, as what happened to the last one no longer applies
       def new_connection
         @update_lock.synchronize { @connection_events = [] }
+      end
+
+      # Called with the header of the context whose features the block gives to the repository. While they are being
+      # replaced they are nobody's, so that a reader who asks after reading one is never given another context's.
+      def load_for(header)
+        @loaded_for = :changing
+        yield
+        @loaded_for = header
+      end
+
+      def loaded_for?(header)
+        [nil, header].include?(@loaded_for)
       end
 
       # Identifies what the repository holds, once its raw update listeners have been given all of it; until then, nil
