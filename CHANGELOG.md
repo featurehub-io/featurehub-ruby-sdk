@@ -73,6 +73,8 @@ Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollo
 
 - fix: of several percentage rollouts, only the first was ever used. With 20% and then 30%, nobody was given the
 second value; now 30% of users are.
+- fix: `attribute_value(key, [])` removed the attribute, so a date rule used the current time. It now has no value, and the
+rule does not match. `nil` still removes it.
 - fix: date-time rules never matched. Dates and date-times are now read as ISO-8601, always in UTC, and compared to the
 second.
 - fix: versions were ordered alphabetically, so 1.10.0 was lower than 1.9.0. They now follow Semantic Versioning,
@@ -90,6 +92,11 @@ line, and patterns such as `^[\w-.]+$`, which never matched, now do. Ruby's own 
 
 Connecting to FeatureHub:
 
+- fix: polling with several API keys only sent the last one, so the other environments' features were missing.
+- fix: an Edge URL can have a query string, such as `https://edge.example.com/?tenant=acme`. It was put in the wrong
+place in the URL, or changed.
+- fix: polling sends the `*` of a client-evaluated key as it is, as the JavaScript SDK does, and no longer as `%2A`, so
+that a CDN keeps one copy for both.
 - fix: features removed from FeatureHub stayed in the repository until the process restarted. A full set of features now
 removes those it does not have. With several API keys, their features are one set, and raw update listeners are
 given them in one call.

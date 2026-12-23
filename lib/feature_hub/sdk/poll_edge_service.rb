@@ -284,10 +284,12 @@ module FeatureHub
       end
 
       def generate_url
-        api_key_cat = (@api_keys.map { |key| "apiKey=#{key}" } * "&")
-        @url = "features?#{api_key_cat}"
+        host, edge_query = EdgeUrl.split(@edge_url)
+        api_keys = @api_keys.map { |key| "apiKey=#{ContextHeader.encode_uri_component(key)}" }.join("&")
+        @url = "features?#{EdgeUrl.query(edge_query, api_keys)}"
         @timeout = ConnectionSettings.new(@logger).poll_timeout
-        @conn = Faraday.new(url: @edge_url) do |f|
+        @conn = Faraday.new(url: host) do |f|
+          f.options.params_encoder = EdgeUrl::AsWritten
           # support whatever compression is available from server
           f.request :gzip
           f.adapter :net_http

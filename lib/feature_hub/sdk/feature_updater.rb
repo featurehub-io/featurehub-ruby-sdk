@@ -30,13 +30,14 @@ module FeatureHub
           text.to_s.strip.empty?
         end
 
-        host, @query = edge_url.strip.split("?", 2)
+        host, @query = EdgeUrl.split(edge_url.strip)
         @url = "#{host.sub(%r{/*\z}, "")}/features/#{api_key.strip}"
         @headers = ExtraHeaders.clean(headers).reject { |name, _| name.casecmp?("content-type") }
                                               .merge("content-type" => "application/json")
         @logger = logger
         @conn = Faraday.new do |f|
           f.options.timeout = timeout
+          f.options.params_encoder = EdgeUrl::AsWritten
           f.adapter :net_http
         end
       end

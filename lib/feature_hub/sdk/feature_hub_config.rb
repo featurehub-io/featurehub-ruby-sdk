@@ -97,7 +97,7 @@ module FeatureHub
 
         if resolved_url && resolved_keys && !resolved_keys.empty?
           detect_client_evaluated(resolved_keys)
-          @edge_url = parse_edge_url(resolved_url)
+          @edge_url = EdgeUrl.normalise(resolved_url)
           @api_keys = resolved_keys
           @edge_service_provider = edge_provider || method(:create_default_provider)
         else
@@ -347,10 +347,6 @@ module FeatureHub
         if api_keys.detect { |k| (@client_evaluated && !k.include?("*")) || (!@client_evaluated && k.include?("*")) }
           raise "api keys must all be of one type"
         end
-      end
-
-      def parse_edge_url(edge_url)
-        edge_url.sub(%r{/*\z}, "/")
       end
     end
   end

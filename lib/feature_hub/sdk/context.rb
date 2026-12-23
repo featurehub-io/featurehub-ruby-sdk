@@ -66,7 +66,8 @@ module FeatureHub
       def attribute_value(key, values)
         return self if key.nil? || key.to_s.empty?
 
-        if values.nil? || (values.respond_to?(:empty?) && values.empty?)
+        # an empty list is kept: a date that has no value is not the same as no date, which is taken to be now
+        if [nil, "", {}].include?(values)
           @attributes.delete(key.to_sym)
         else
           @attributes[key.to_sym] = as_list(values)
