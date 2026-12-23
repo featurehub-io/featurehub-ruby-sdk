@@ -32,7 +32,9 @@ module FeatureHub
         @context_lock = Monitor.new
         # whether the features are those of the context
         @context_loaded = false
-        # held while fetching a context's features
+        # changes whenever a request for the current context ends, however it ended
+        @last_request = nil
+        # held while fetching a context's features, or starting to poll
         @request_lock = Monitor.new
 
         generate_url
@@ -56,10 +58,15 @@ module FeatureHub
       end
 
       def context_change(new_header)
-        return if !use_context(new_header) && @context_loaded
+        changed = use_context(new_header)
+        return if !changed && @context_loaded
 
-        # whoever else asked for the same context may have fetched it meanwhile
-        @request_lock.synchronize { fetch_context unless @context_loaded || @stopped }
+        # none has ended yet for a new context
+        last_request = changed ? nil : @last_request
+        @request_lock.synchronize do
+          # whoever else asked for the same context may have made the request meanwhile, even if it failed
+          fetch_context unless @context_loaded || @stopped || !@last_request.equal?(last_request)
+        end
       end
 
       def current_context?(header)
@@ -94,6 +101,7 @@ module FeatureHub
           # the ETag is of the features for the old context
           @etag = nil
           @context_loaded = false
+          @last_request = nil
           @context = new_header
           @sha_context = ContextHeader.context_sha(@context)
           true
@@ -101,11 +109,16 @@ module FeatureHub
       end
 
       def poll_with_interval
-        return unless @interval.zero? ? first_poll? : create_task?
+        return if active
 
-        get_updates
+        # deciding to make the request and making it are one step, or a context's could be made in between
+        @request_lock.synchronize do
+          return unless @interval.zero? ? first_poll? : create_task?
 
-        @task_lock.synchronize { @task&.execute } # could have been shutdown
+          get_updates
+
+          @task_lock.synchronize { @task&.execute } # could have been shutdown
+        end
       end
 
       # Returns false if there is a timer already, or there is not to be one
@@ -187,6 +200,8 @@ module FeatureHub
           # we can get timeout errors for transient network failures, this should not prevent the
           # next poll from happening however
           @logger&.error("featurehub: failed to connect or similar error #{e&.message}")
+        ensure
+          @context_lock.synchronize { @last_request = Object.new if context == @context }
         end
       end
 

@@ -105,6 +105,8 @@ ETag again.
 only one. There is now one connection, however many threads start it.
 - fix: building a context after `config.close` connected again. Now nothing does, and a context made before
 `config.force_new_edge_service` uses the new connection. An edge service that has been closed stays closed.
+- fix: with a server-evaluated key, threads building the same context at the same moment each repeated its request if it
+failed. They now share the one request, and building the context again makes another.
 - fix: a stream closed while connecting, or waiting to retry, could stay open.
 - fix: an Edge URL that ended with more than one slash was not found.
 - fix: streaming ignored FeatureHub saying that an environment is stale, or that the connection has failed.

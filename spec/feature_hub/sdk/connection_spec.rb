@@ -183,6 +183,106 @@ RSpec.describe "connecting to FeatureHub" do
     end
   end
 
+  describe "one request for a context" do
+    let(:key) { "omuco/isaan/ling" }
+
+    def sent
+      requests.map { |request| request.headers["x-featurehub"] }
+    end
+
+    [0, 30].each do |interval|
+      it "is made if its request ends just before one that was about to start, every #{interval} seconds" do
+        config.use_polling_edge_service(interval)
+        service = config.get_or_create_edge_service
+        building = nil
+        allow(service).to receive(:get_updates).and_wrap_original do |original|
+          # init has decided to make a request
+          if building.nil?
+            building = Thread.new { config.new_context.user_key("orm").build }
+            building.join(0.3)
+          end
+          original.call
+        end
+        config.init
+        building.join
+        expect(sent).to eq(["userkey=orm"])
+        expect(config.repository).to be_ready
+      end
+    end
+
+    %i[use_polling_edge_service use_passive_polling_edge_service].each do |use|
+      it "is shared by 20 callers though it fails, until one asks again, with #{use}" do
+        config.public_send(use, 30)
+        config.init
+        status[:is] = 503
+        gate[:queue] = Queue.new
+        contexts = Array.new(20) { config.new_context.user_key("orm") }
+        threads = contexts.map { |context| Thread.new { context.build } }
+        wait_until { requests.size == 2 && threads.all?(&:stop?) }
+        21.times { gate[:queue] << true }
+        threads.each(&:join)
+        expect(sent).to eq([nil, "userkey=orm"])
+
+        status[:is] = 200
+        contexts.first.build
+        expect(sent.size).to eq(3)
+        expect(contexts.last.string("shop")).to eq("ling")
+      end
+    end
+
+    it "is made when starting at the same time, in either order, whether or not it fails" do
+      40.times do |i|
+        status[:is] = i % 4 < 2 ? 200 : 503
+        requests.clear
+        other = FeatureHub::Sdk::FeatureHubConfig.new(edge.url, [key])
+        other.use_polling_edge_service(i.even? ? 0 : 30)
+        context = other.new_context.user_key("orm")
+        start = Queue.new
+        threads = [-> { other.init }, -> { context.build }].rotate(i / 4).map do |action|
+          Thread.new { start.pop && action.call }
+        end
+        2.times { start << true }
+        threads.each(&:join)
+        other.close
+        expect(sent.count("userkey=orm")).to eq(1)
+        expect(sent.count(nil)).to be <= 1
+      end
+    end
+
+    [200, 503].each do |answer|
+      it "is shared by changes made while another was being fetched, for the last of them, with a #{answer}" do
+        config.use_polling_edge_service(30)
+        config.init
+        status[:is] = answer
+        gate[:queue] = Queue.new
+        threads = %w[orm kwong tofu ling].map.with_index do |name, i|
+          thread = Thread.new { config.new_context.user_key(name).build }
+          wait_until { requests.size == 2 && (i.zero? || thread.stop?) }
+          sleep(0.01)
+          thread
+        end
+        4.times { gate[:queue] << true }
+        threads.each(&:join)
+        expect(sent).to eq([nil, "userkey=orm", "userkey=ling"])
+      end
+    end
+
+    it "is not shared with another context" do
+      config.use_polling_edge_service(30)
+      config.init
+      status[:is] = 503
+      gate[:queue] = Queue.new
+      threads = %w[orm kwong].map.with_index do |name, i|
+        thread = Thread.new { config.new_context.user_key(name).build }
+        wait_until { requests.size == 2 && (i.zero? || thread.stop?) }
+        thread
+      end
+      2.times { gate[:queue] << true }
+      threads.each(&:join)
+      expect(sent).to eq([nil, "userkey=orm", "userkey=kwong"])
+    end
+  end
+
   # polling-zero-interval
   describe "an interval of 0" do
     %i[use_polling_edge_service use_passive_polling_edge_service].each do |use|
