@@ -3,8 +3,8 @@
 require "json"
 require_relative "../../support/fake_edge"
 
-# featurehub-protocol.yaml providers.context_change.single_context: with a server-evaluated key, the features held are
-# those of one context, and no other is given them
+# featurehub-protocol.yaml providers.context_change.single_context: with a server-evaluated key there is one
+# user and one context. When the user's own attributes change, the features held for the old ones are not given.
 RSpec.describe "the features of a server-evaluated context" do
   let(:answer) { { status: 200 } }
   let(:edge) do
@@ -15,8 +15,7 @@ RSpec.describe "the features of a server-evaluated context" do
     end
   end
   let(:config) { FeatureHub::Sdk::FeatureHubConfig.new(edge.url, ["omuco/isaan/ling"]) }
-  let(:ling) { config.new_context.user_key("ling") }
-  let(:orm) { config.new_context.user_key("orm") }
+  let(:context) { config.new_context.country("isaan") }
 
   after do
     config.close
@@ -40,60 +39,56 @@ RSpec.describe "the features of a server-evaluated context" do
     describe "with #{use}" do
       before do
         config.public_send(use, 30)
-        ling.build
+        context.build
       end
 
       # conformance: direct-context-change
-      it "are not given to one whose request has not been answered, for which build waits" do
+      it "are not given once the attributes change, until those of the new ones arrive, for which build waits" do
         answer[:gate] = Queue.new
-        building = Thread.new { orm.build }
+        building = Thread.new { context.country("bangkok").build }
         wait_until { edge.requests.size == 2 }
-        expect([orm.string("shop"), ling.string("shop")]).to eq([nil, "for userkey=ling"])
+        expect(context.string("shop")).to be_nil
         expect(config.repository).not_to be_ready
         expect(building.join(0.1)).to be_nil
         answer[:gate] << true
         building.join
         expect(config.repository).to be_ready
-        expect([orm.string("shop"), ling.string("shop")]).to eq(["for userkey=orm", nil])
+        expect(context.string("shop")).to eq("for country=bangkok")
       end
 
       [503, 403].each do |status|
-        it "are not given to one whose request failed with a #{status}, and still are to their own" do
+        it "are not given if the request for the new attributes failed with a #{status}" do
           answer[:status] = status
-          orm.build
-          read = orm.feature("shop")
+          context.country("bangkok").build
+          read = context.feature("shop")
           aggregate_failures do
             expect([read.exists?, read.set?, read.value, read.version]).to eq([false, false, nil, -1])
             expect(read).to be_phantom
-            expect(orm.exists?("shop")).to be(false)
-            expect(ling.string("shop")).to eq("for userkey=ling")
+            expect(context.exists?("shop")).to be(false)
           end
         end
       end
 
-      it "are not given to one with no attributes, which asks for its own" do
-        nobody = config.new_context
-        expect(nobody.string("shop")).to be_nil
-        expect(nobody.build.string("shop")).to eq("for nobody")
-        expect(ling.string("shop")).to be_nil
-        expect(ling.build.string("shop")).to eq("for userkey=ling")
+      it "are fetched again when the last attribute is removed" do
+        expect(context.clear.build.string("shop")).to eq("for nobody")
+        expect(context.country("isaan").build.string("shop")).to eq("for country=isaan")
       end
 
       it "are not given through a feature that was read before" do
-        read = ling.feature("shop")
-        expect(read.string).to eq("for userkey=ling")
-        orm.build
+        answer[:status] = 503
+        read = context.feature("shop")
+        expect(read.string).to eq("for country=isaan")
+        context.country("bangkok").build
         expect(read.string).to be_nil
       end
 
-      it "are not given to another across a new connection, or after it is closed" do
+      it "are given across a new connection, and after it is closed, only while the attributes are the same" do
         answer[:status] = 503
         config.force_new_edge_service
-        orm.build
-        expect([orm.string("shop"), ling.string("shop")]).to eq([nil, "for userkey=ling"])
+        expect(context.string("shop")).to eq("for country=isaan")
         config.close
-        expect(ling.string("shop")).to eq("for userkey=ling")
-        expect(ling.user_key("kwong").build.string("shop")).to be_nil
+        expect(context.string("shop")).to eq("for country=isaan")
+        expect(context.country("bangkok").build.string("shop")).to be_nil
       end
 
       it "do not stop an override" do
@@ -104,35 +99,81 @@ RSpec.describe "the features of a server-evaluated context" do
         end
         config.register_interceptor(override.new)
         answer[:status] = 503
-        expect(orm.build.string("shop")).to eq("tofu")
+        expect(context.country("bangkok").build.string("shop")).to eq("tofu")
       end
     end
   end
 
-  it "are never another's, while contexts change" do
+  it "are never those of the old attributes, while they change" do
     config.use_polling_edge_service(30)
-    wrong = Queue.new
-    finished = false
-    readers = [ling, orm].zip(%w[ling orm]).map do |context, name|
-      context.build
-      Thread.new do
-        until finished
-          read = context.string("shop")
-          wrong << [name, read] unless [nil, "for userkey=#{name}"].include?(read)
-          sleep(0.0002) # lets the others run
+    wrong = Array.new(40) do |i|
+      name = i.even? ? "bangkok" : "isaan"
+      read = context.country(name).build.string("shop")
+      [name, read] unless read == "for country=#{name}"
+    end
+    expect(wrong.compact).to eq([])
+  end
+
+  describe "read while they are being replaced" do
+    let(:repository) { config.repository }
+    let(:edge_service) { Class.new(FeatureHub::Sdk::EdgeService) }
+
+    before { config.edge_service_provider(edge_service.method(:new)) }
+
+    def replace(country, version: 1)
+      repository.load_for("country=#{country}") do
+        repository.notify("features", [JSON.parse(JSON.generate(feature(country).merge(version: version)))])
+        yield if block_given?
+      end
+    end
+
+    # Runs the block once, when the held feature's state has been taken but nothing has been done with it
+    def after_reading
+      done = false
+      allow(repository.feature("shop")).to receive(:internal_feature_state).and_wrap_original do |original|
+        original.call.tap do
+          next if done
+
+          done = true
+          yield
         end
       end
     end
-    40.times { [ling, orm].each { |context| config.new_context.user_key(context.get_attr(:userkey).first).build } }
-    finished = true
-    readers.each(&:join)
-    expect(wrong).to be_empty
+
+    it "are never the old ones, if the new arrive just after those were read" do
+      context.build
+      replace("isaan")
+      context.country("bangkok").build
+      after_reading { replace("bangkok", version: 2) }
+      # reading the version takes the state only once
+      expect(context.feature("shop").version).to eq(-1).or eq(2)
+      replace("bangkok", version: 2)
+      expect(context.feature("shop").version).to eq(2)
+    end
+
+    it "are the new ones, if the attributes change and theirs arrive just after the old were read" do
+      context.build
+      replace("isaan")
+      after_reading do
+        context.country("bangkok").build
+        replace("bangkok", version: 2)
+      end
+      expect(context.feature("shop").version).to eq(2)
+    end
+
+    it "are still given while the same attributes' features are fetched again" do
+      context.build
+      replace("isaan")
+      reads = []
+      replace("isaan") { reads << context.string("shop") }
+      expect(reads).to eq(["isaan"])
+    end
   end
 
-  it "are any context's if they did not come from a connection" do
+  it "are given if they did not come from a connection" do
     config.repository.notify("features", [JSON.parse(JSON.generate(feature("abu")))])
     answer[:status] = 503
     config.use_polling_edge_service(30)
-    expect(ling.build.string("shop")).to eq("abu")
+    expect(context.build.string("shop")).to eq("abu")
   end
 end

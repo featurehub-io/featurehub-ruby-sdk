@@ -129,7 +129,7 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
           expect(poller.stopped).to eq(true)
 
           poller.poll
-          poller.context_change("userkey=orm")
+          poller.context_change("country=bangkok")
         end
       end
 
@@ -210,10 +210,10 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
 
       it "keeps an etag while nothing changes, and drops it for a new context" do
         replies(reply("[]", "ling"), reply("", nil, 304), reply("", nil, 503), reply("[]", "orm"))
-        poller.context_change("userkey=ling")
+        poller.context_change("country=isaan")
         2.times { poller.send(:get_updates) }
         expect(poller.etag).to eq("ling")
-        poller.context_change("userkey=orm")
+        poller.context_change("country=bangkok")
         expect(sent).to eq([nil, "ling", "ling", nil])
         expect(poller.etag).to eq("orm")
       end
@@ -233,22 +233,36 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
         allow(repo).to receive(:notify) do
           next if changer
 
-          changer = Thread.new { poller.context_change("userkey=orm") }
+          changer = Thread.new { poller.context_change("country=bangkok") }
           sleep(0.1) # it has to wait for the features and etag of the old context
         end
-        poller.context_change("userkey=ling")
+        poller.context_change("country=isaan")
         changer.join
+        expect(sent).to eq([nil, nil])
+        expect(poller.etag).to eq("orm")
+      end
+
+      it "does not keep an etag if a repository changes the context while it is given the features" do
+        replies(reply("[]", "ling"), reply("[]", "orm"))
+        changed = false
+        allow(repo).to receive(:notify) do
+          next if changed
+
+          changed = true
+          poller.context_change("country=bangkok")
+        end
+        poller.context_change("country=isaan")
         expect(sent).to eq([nil, nil])
         expect(poller.etag).to eq("orm")
       end
 
       it "drops a reply for a context that has since changed" do
         old = lambda do
-          poller.context_change("userkey=orm")
+          poller.context_change("country=bangkok")
           reply('[{"features": [{"key": "ling"}]}]', "ling")
         end
         replies(old, reply('[{"features": [{"key": "orm"}]}]', "orm"))
-        poller.context_change("userkey=ling")
+        poller.context_change("country=isaan")
         expect(poller.etag).to eq("orm")
         expect(repo).to have_received(:notify).once.with("features", [{ "key" => "orm" }], "polling")
       end

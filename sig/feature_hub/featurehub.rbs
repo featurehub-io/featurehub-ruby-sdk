@@ -243,6 +243,8 @@ module FeatureHub
       @features: Hash[String, FeatureStateHolder]
       @ready: bool
 
+      attr_reader load_count: Integer
+
       def initialize: (apply_features: nil | ApplyFeatures) -> void
 
       def apply: (strategies: Array[RolloutStrategy], key: String, feature_id: String, context: ClientContext) -> Applied

@@ -270,6 +270,9 @@ module FeatureHub
           return if context != @context
 
           notify_features("features", features, "polling", context)
+          # an application's own repository could have changed it
+          return if context != @context
+
           @context_loaded = true
           # only once the features are in use, or the server would keep replying that nothing has changed
           @etag = resp.headers["etag"]

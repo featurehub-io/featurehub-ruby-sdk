@@ -255,31 +255,33 @@ RSpec.describe "connecting to FeatureHub" do
         config.init
         status[:is] = answer
         gate[:queue] = Queue.new
-        threads = %w[orm kwong tofu ling].map.with_index do |name, i|
-          thread = Thread.new { config.new_context.user_key(name).build }
+        context = config.new_context
+        threads = %w[isaan bangkok hongkong thailand].map.with_index do |name, i|
+          thread = Thread.new { context.country(name).build }
           wait_until { requests.size == 2 && (i.zero? || thread.stop?) }
           sleep(0.01)
           thread
         end
         4.times { gate[:queue] << true }
         threads.each(&:join)
-        expect(sent).to eq([nil, "userkey=orm", "userkey=ling"])
+        expect(sent).to eq([nil, "country=isaan", "country=thailand"])
       end
     end
 
-    it "is not shared with another context" do
+    it "is not shared once the attributes change" do
       config.use_polling_edge_service(30)
       config.init
       status[:is] = 503
       gate[:queue] = Queue.new
-      threads = %w[orm kwong].map.with_index do |name, i|
-        thread = Thread.new { config.new_context.user_key(name).build }
+      context = config.new_context
+      threads = %w[isaan bangkok].map.with_index do |name, i|
+        thread = Thread.new { context.country(name).build }
         wait_until { requests.size == 2 && (i.zero? || thread.stop?) }
         thread
       end
       2.times { gate[:queue] << true }
       threads.each(&:join)
-      expect(sent).to eq([nil, "userkey=orm", "userkey=kwong"])
+      expect(sent).to eq([nil, "country=isaan", "country=bangkok"])
     end
   end
 
@@ -342,12 +344,12 @@ RSpec.describe "connecting to FeatureHub" do
       # conformance: passive-asks-again
       it "asks again for a context whose features could not be fetched, once the interval has passed" do
         service
-        context = config.new_context.user_key("ling").build
+        context = config.new_context.country("isaan").build
         status[:is] = 503
-        context.user_key("orm").build
+        context.country("bangkok").build
         status[:is] = 200
         value[:is] = "orm"
-        # those held are the other context's
+        # those held are of the old attributes
         expect([context.string("shop"), requests.size]).to eq([nil, 2])
         clock[:at] += 30
         expect([context.string("not held"), requests.size, config.repository.ready?]).to eq([nil, 3, true])
@@ -414,9 +416,9 @@ RSpec.describe "connecting to FeatureHub" do
       let(:key) { "omuco/isaan/ling" }
 
       it "fetches at once for a new context, and only then" do
-        config.new_context.user_key("ling").build
-        config.new_context.user_key("orm").build.build
-        expect(requests.map { |r| r.headers["x-featurehub"] }).to eq(%w[userkey=ling userkey=orm])
+        context = config.new_context.country("isaan").build
+        context.country("bangkok").build.build
+        expect(requests.map { |r| r.headers["x-featurehub"] }).to eq(%w[country=isaan country=bangkok])
         expect(requests.map { |r| r.headers["if-none-match"] }).to eq([nil, nil])
       end
     end

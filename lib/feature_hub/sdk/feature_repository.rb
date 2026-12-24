@@ -11,7 +11,8 @@ module FeatureHub
       YAML_SOURCES = %w[local-yaml local-yaml-store].freeze
       STORE_SOURCES = (%w[redis-store memcache-store] + YAML_SOURCES).freeze
 
-      attr_reader :features
+      # load_count changes whenever the features held are replaced by those of another context
+      attr_reader :features, :load_count
 
       def initialize(apply_features = nil, logger = nil)
         super()
@@ -27,6 +28,7 @@ module FeatureHub
         @ready = false
         # the header of the context whose features these are; nil if no connection has given any
         @loaded_for = nil
+        @load_count = 0
         # the header of the context that was built last; empty if there has been none on this connection
         @current_context = ""
         @logger = logger
@@ -126,9 +128,13 @@ module FeatureHub
       end
 
       # Called with the header of the context whose features the block gives to the repository. While they are being
-      # replaced they are nobody's, so that a reader who asks after reading one is never given another context's.
+      # replaced they are no context's, so that one read meanwhile is never taken for the new context's.
       def load_for(header)
-        @loaded_for = :changing
+        # those of the same attributes, fetched again, can be read throughout
+        unless header == @loaded_for
+          @load_count += 1
+          @loaded_for = :changing
+        end
         yield
         @loaded_for = header
       end

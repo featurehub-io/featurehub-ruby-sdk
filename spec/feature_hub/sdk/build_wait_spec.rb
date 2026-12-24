@@ -8,19 +8,19 @@ require_relative "../../support/fake_edge"
 RSpec.describe "waiting for a changed context" do
   include EnvironmentHelper
 
-  # each user's requests wait for an answer: a status, or :none to say nothing until the end
+  # each country's requests wait for an answer: a status, or :none to say nothing until the end
   let(:answers) { Hash.new { |all, name| all[name] = Queue.new } }
   let(:edge) do
     FakeEdge.new do |request|
       header = request.headers["x-featurehub"]
-      status = header ? answers[header.delete_prefix("userkey=")].pop : 200
+      status = header ? answers[header.delete_prefix("country=")].pop : 200
       [status, {}, JSON.generate([{ features: [feature(header || "nobody")] }])]
     end
   end
   let(:config) { FeatureHub::Sdk::FeatureHubConfig.new(edge.url, ["omuco/isaan/ling"]) }
   let(:context) { config.new_context }
 
-  before { %w[ling orm].each { |name| answers[name] } }
+  before { %w[isaan bangkok].each { |name| answers[name] } }
 
   after do
     config.close
@@ -47,10 +47,21 @@ RSpec.describe "waiting for a changed context" do
 
   # Returns once the request has been sent, or if there is to be none yet, once it is waiting
   def change_to(name, requests: nil)
-    thread = Thread.new { context.user_key(name).build }
+    thread = Thread.new { context.country(name).build }
     wait_until { requests ? sent.size == requests : thread.stop? }
     sleep(0.02)
     thread
+  end
+
+  # Returns a queue that is given something as each thread that fetches a context's features ends
+  def fetches_of(service)
+    ended = Queue.new
+    allow(service).to receive(:fetch_newest).and_wrap_original do |original, *args|
+      original.call(*args)
+    ensure
+      ended << true
+    end
+    ended
   end
 
   def seconds
@@ -70,42 +81,42 @@ RSpec.describe "waiting for a changed context" do
 
       # conformance: direct-context-change-overtaken
       it "is for the newest one's features, if it was changed again" do
-        ling = change_to("ling", requests: 2)
-        orm = change_to("orm")
-        answers["ling"] << 200
+        isaan = change_to("isaan", requests: 2)
+        bangkok = change_to("bangkok")
+        answers["isaan"] << 200
         wait_until { sent.size == 3 }
-        expect([ling.join(0.1), orm.join(0.1), config.repository.ready?]).to eq([nil, nil, false])
-        answers["orm"] << 200
-        expect([ling.join(2), orm.join(2)]).to eq([ling, orm])
-        expect([context.string("shop"), config.repository.ready?]).to eq(["userkey=orm", true])
-        expect(sent).to eq([nil, "userkey=ling", "userkey=orm"])
+        expect([isaan.join(0.1), bangkok.join(0.1), config.repository.ready?]).to eq([nil, nil, false])
+        answers["bangkok"] << 200
+        expect([isaan.join(2), bangkok.join(2)]).to eq([isaan, bangkok])
+        expect([context.string("shop"), config.repository.ready?]).to eq(["country=bangkok", true])
+        expect(sent).to eq([nil, "country=isaan", "country=bangkok"])
       end
 
       it "is for the newest one's features, if a request that failed was being made again" do
-        answers["ling"] << 503
-        context.user_key("ling").build
-        ling = change_to("ling", requests: 3)
-        orm = change_to("orm")
-        answers["ling"] << 503
+        answers["isaan"] << 503
+        context.country("isaan").build
+        isaan = change_to("isaan", requests: 3)
+        bangkok = change_to("bangkok")
+        answers["isaan"] << 503
         wait_until { sent.size == 4 }
-        expect([ling.join(0.1), orm.join(0.1)]).to eq([nil, nil])
-        answers["orm"] << 200
-        expect([ling.join(2), orm.join(2)]).to eq([ling, orm])
-        expect(context.string("shop")).to eq("userkey=orm")
+        expect([isaan.join(0.1), bangkok.join(0.1)]).to eq([nil, nil])
+        answers["bangkok"] << 200
+        expect([isaan.join(2), bangkok.join(2)]).to eq([isaan, bangkok])
+        expect(context.string("shop")).to eq("country=bangkok")
       end
 
       it "ends for both if the newest one's request fails" do
-        threads = [change_to("ling", requests: 2), change_to("orm")]
-        answers["ling"] << 200
-        answers["orm"] << 503
+        threads = [change_to("isaan", requests: 2), change_to("bangkok")]
+        answers["isaan"] << 200
+        answers["bangkok"] << 503
         expect(threads.map { |thread| thread.join(2) }).to eq(threads)
         expect([context.string("shop"), config.repository.ready?, sent.size]).to eq([nil, false, 3])
       end
 
       it "ends for both when the key is rejected" do
-        threads = [change_to("ling", requests: 2), change_to("orm")]
-        answers["ling"] << 403
-        answers["orm"] << 403
+        threads = [change_to("isaan", requests: 2), change_to("bangkok")]
+        answers["isaan"] << 403
+        answers["bangkok"] << 403
         expect(threads.map { |thread| thread.join(2) }).to eq(threads)
         expect([config.connection_failed?, sent.size]).to eq([true, 3])
       end
@@ -113,24 +124,26 @@ RSpec.describe "waiting for a changed context" do
       # conformance: direct-context-change-limit
       it "ends at once when the config is closed, and nothing more is requested or used" do
         repository = config.repository
-        threads = [change_to("ling", requests: 2), change_to("orm")]
+        ended = fetches_of(config.get_or_create_edge_service)
+        threads = [change_to("isaan", requests: 2), change_to("bangkok")]
         config.close
         expect(threads.map { |thread| thread.join(1) }).to eq(threads)
-        answers["ling"] << 200
-        answers["orm"] << 200
-        sleep(0.2)
+        answers["isaan"] << 200
+        answers["bangkok"] << 200
+        expect(Array.new(2) { ended.pop(timeout: 2) }).to eq([true, true])
         expect([sent.size, repository.ready?]).to eq([2, false])
       end
 
       it "leaves the next connection's features alone" do
-        change = change_to("ling", requests: 2)
+        ended = fetches_of(config.get_or_create_edge_service)
+        change = change_to("isaan", requests: 2)
         config.force_new_edge_service
         expect(change.join(1)).to eq(change)
-        answers["orm"] << 200
-        context.user_key("orm").build
-        answers["ling"] << 200
-        sleep(0.2)
-        expect(context.string("shop")).to eq("userkey=orm")
+        answers["bangkok"] << 200
+        context.country("bangkok").build
+        answers["isaan"] << 200
+        expect(ended.pop(timeout: 2)).to be(true)
+        expect(context.string("shop")).to eq("country=bangkok")
       end
 
       context "with a short limit" do
@@ -138,16 +151,16 @@ RSpec.describe "waiting for a changed context" do
 
         # conformance: direct-context-change-limit
         it "ends at the limit, however many requests it waits for" do
-          ling = change_to("ling", requests: 2)
+          isaan = change_to("isaan", requests: 2)
           sleep(0.3)
-          orm = nil
+          bangkok = nil
           # its own request can only start once the other's has timed out
-          expect(seconds { (orm = change_to("orm")).join }).to be_between(0.45, 0.65)
-          expect(ling.join(0.4)).to eq(ling)
+          expect(seconds { (bangkok = change_to("bangkok")).join }).to be_between(0.45, 0.65)
+          expect(isaan.join(0.4)).to eq(isaan)
           expect([context.string("shop"), config.repository.ready?]).to eq([nil, false])
-          answers["orm"] << 200
+          answers["bangkok"] << 200
           wait_until { config.repository.ready? }
-          expect(context.string("shop")).to eq("userkey=orm")
+          expect(context.string("shop")).to eq("country=bangkok")
         end
       end
     end
@@ -157,9 +170,9 @@ RSpec.describe "waiting for a changed context" do
     config.use_polling_edge_service(30)
     config.init
     built = Queue.new
-    config.add_connection_listener { built << config.new_context.user_key("orm").build }
-    answers["ling"] << 403
-    expect(seconds { context.user_key("ling").build }).to be < 2
+    config.add_connection_listener { built << context.country("bangkok").build }
+    answers["isaan"] << 403
+    expect(seconds { context.country("isaan").build }).to be < 2
     expect(built.size).to eq(1)
   end
 
@@ -167,11 +180,11 @@ RSpec.describe "waiting for a changed context" do
   it "ends when FeatureHub returns an error, and the next poll's features are used" do
     with_env("FEATUREHUB_TEST_POLLING" => "true") { config.use_polling_edge_service(0.3) }
     config.init
-    answers["ling"] << 503
-    expect(seconds { context.user_key("ling").build }).to be < 0.3
+    answers["isaan"] << 503
+    expect(seconds { context.country("isaan").build }).to be < 0.3
     expect([context.string("shop"), config.repository.ready?]).to eq([nil, false])
-    answers["ling"] << 200
+    answers["isaan"] << 200
     wait_until { config.repository.ready? }
-    expect(context.string("shop")).to eq("userkey=ling")
+    expect(context.string("shop")).to eq("country=isaan")
   end
 end

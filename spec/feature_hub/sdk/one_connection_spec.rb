@@ -99,7 +99,7 @@ RSpec.describe "one connection" do
         service = config.get_or_create_edge_service
         config.close
 
-        context.user_key("kwong").build
+        context.country("isaan").build
         config.init
         config.force_new_edge_service
         service.poll
@@ -109,14 +109,14 @@ RSpec.describe "one connection" do
       end
     end
 
-    it "is not asked for another context's features" do
+    it "is not asked for the features of changed attributes" do
       server_config = FeatureHub::Sdk::FeatureHubConfig.new(edge.url, ["omuco/isaan/ling"])
       server_config.use_polling_edge_service(30)
       context = server_config.new_context.user_key("orm").build
       server_config.close
       expect(context.string("shop")).to eq("ling")
-      context.user_key("ling").build
-      # those held are the other context's
+      context.country("isaan").build
+      # those held are of the old attributes
       expect(context.string("shop")).to be_nil
       expect(opened.size).to eq(1)
     end

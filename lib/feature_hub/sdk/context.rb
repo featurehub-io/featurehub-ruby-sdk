@@ -236,11 +236,17 @@ module FeatureHub
         state = super
         return state unless @repo.respond_to?(:loaded_for?)
 
-        # as it was last built
-        ContextFeatureState.new(key, @repo, state, self) { @repo.loaded_for?(@old_header.to_s) }
+        ContextFeatureState.new(key, @repo, state, self) { held_features }
       end
 
       private
+
+      # What identifies the features held, if they are for the attributes as last built
+      def held_features
+        header = @old_header.to_s
+        load = @repo.respond_to?(:load_count) ? @repo.load_count : 0
+        [header, load] if @repo.loaded_for?(header)
+      end
 
       def another_context?(edge)
         edge.respond_to?(:current_context?) && !edge.current_context?("")

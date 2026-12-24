@@ -81,8 +81,10 @@ rule does not match. `nil` still removes it.
 second.
 - fix: versions were ordered alphabetically, so 1.10.0 was lower than 1.9.0. They now follow Semantic Versioning,
 pre-releases included, and "includes" and "excludes" accept ranges such as `^1.2.0` or `>=1.0.0 <2.0.0`.
-- fix: a value that made no sense for a rule, such as an invalid version or IP address, or a boolean or a number
-rather than a string, raised an error. It now does not match, "not equals" and "excludes" included.
+- fix: a value that made no sense for a rule, such as an invalid version or IP address, raised an error. It now does not
+match, "not equals" and "excludes" included.
+- fix: a boolean or a number given to a rule for text, versions or IP addresses raised an error. It is now read as its
+text, as FeatureHub reads it, so `1.5` is the version 1.5.0.
 - "not equals" and "excludes" need all of a user's values to pass, where one was enough. Someone who is both `admin` and
 `viewer` is now excluded by "excludes admin".
 - numbers support only "equals", "not equals" and the greater and less comparisons; other conditions never match.
@@ -128,9 +130,9 @@ only one. There is now one connection, however many threads start it.
 `config.force_new_edge_service` uses the new connection. An edge service that has been closed stays closed.
 - fix: with a server-evaluated key, threads building the same context at the same moment each repeated its request if it
 failed. They now share the one request, and building the context again makes another.
-- fix: with a server-evaluated key, a context could be given another one's values: when its own request failed or had
-not been answered, or when another context had been built since. A context is now given only the features fetched for
-it, and otherwise they are not set, so your defaults apply. Building it again fetches its own.
+- fix: with a server-evaluated key, when the user's attributes changed, features kept their old values until the new ones
+arrived, and for good if the request failed. They are now not set until then, so your defaults apply. Use a config and a
+context for one user only: for another user, close the config and create a new one.
 - fix: a stream closed while connecting, or waiting to retry, could stay open.
 - fix: an Edge URL that ended with more than one slash was not found.
 - fix: streaming ignored FeatureHub saying that an environment is stale, or that the connection has failed.

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "../../support/environment"
+
 RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
   it "api keys should be of a consistent type" do
     expect do
@@ -223,11 +225,10 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
 
   # feature-store.yaml conformance: read-only-refuses
   describe ".read_only" do
-    after { ENV.delete("FEATUREHUB_CLIENT_API_KEY") }
+    include EnvironmentHelper
 
     it "takes the key from FEATUREHUB_CLIENT_API_KEY if it is not given one" do
-      ENV["FEATUREHUB_CLIENT_API_KEY"] = "omuco/isaan/ling*orm"
-      config = described_class.read_only
+      config = with_env("FEATUREHUB_CLIENT_API_KEY" => "omuco/isaan/ling*orm") { described_class.read_only }
       aggregate_failures do
         expect(config).to be_read_only
         expect(config.environment_id).to eq("isaan")
@@ -238,15 +239,14 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
     it "ignores the rest of the environment" do
       vars = { "FEATUREHUB_EDGE_URL" => "http://kwong.example", "FEATUREHUB_CLIENT_API_KEY" => "omuco/isaan/ling*orm",
                "FEATUREHUB_SERVER_API_KEY" => "omuco/isaan/chago" }
-      ENV.update(vars)
-      expect(described_class.read_only.api_keys).to eq(["omuco/isaan/ling*orm"])
-    ensure
-      vars.each_key { |name| ENV.delete(name) }
+      expect(with_env(vars) { described_class.read_only.api_keys }).to eq(["omuco/isaan/ling*orm"])
     end
 
     it "needs an API key" do
-      expect { described_class.read_only }.to raise_error(ArgumentError, /needs an API key/)
-      expect { described_class.read_only(" ") }.to raise_error(ArgumentError, /needs an API key/)
+      with_env("FEATUREHUB_CLIENT_API_KEY" => nil) do
+        expect { described_class.read_only }.to raise_error(ArgumentError, /needs an API key/)
+        expect { described_class.read_only(" ") }.to raise_error(ArgumentError, /needs an API key/)
+      end
     end
 
     it "refuses a server-evaluated key" do

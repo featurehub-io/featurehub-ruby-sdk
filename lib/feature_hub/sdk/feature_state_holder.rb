@@ -146,18 +146,21 @@ module FeatureHub
       end
     end
 
-    # A feature as a server-evaluated context sees it: missing, unless the features held are that context's
+    # A feature as a server-evaluated context sees it: missing, unless the features held are for its attributes
     class ContextFeatureState < FeatureStateHolder
-      # The block returns whether they are
+      # The block returns what identifies the features held if they are, and otherwise nil
       def initialize(key, repo, parent_state, ctx, &held)
         super(key, repo, nil, parent_state, ctx)
         @held = held
       end
 
       def top_feature_state
-        # read before asking, as another context's could replace it in between
-        state = @parent_state.feature_state
-        FeatureStateHolder.new(@key, @repo, @held.call ? state : nil)
+        loop do
+          held = @held.call
+          state = @parent_state.feature_state if held
+          # the attributes, and the features, could have changed in between
+          return FeatureStateHolder.new(@key, @repo, state) if held == @held.call
+        end
       end
 
       def phantom?
