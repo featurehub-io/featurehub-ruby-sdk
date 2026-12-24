@@ -143,7 +143,7 @@ module FeatureHub
 
           year, month, day, hour, minute, second = match.captures[0..5].map(&:to_i)
           # Time would take 24:00 and :60 to be the next day and minute
-          return nil unless Date.valid_date?(year, month, day) && hour < 24 && second < 60
+          return nil unless Date.valid_date?(year, month, day, Date::GREGORIAN) && hour < 24 && second < 60
 
           Time.new(year, month, day, hour, minute, second, offset(match[7])).getutc
         rescue ArgumentError

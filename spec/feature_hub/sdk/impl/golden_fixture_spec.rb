@@ -63,6 +63,9 @@ RSpec.describe "rollout strategies conformance" do
    ['^\k$', "k", true], ['^\k<a>$', "k<a>", true], ['^[\k]$', "k", true], ['^(?<!a)\k<a>$', "k<a>", true],
    ['^[(?<a>]\k<a>$', "<k<a>", true], ['^\(?<a>\k<a>$', "(<a>k<a>", true], ['^(?<a>or|m)\k<a>$', "oror", true],
    ['^(?<a>or|m)\k<a>$', "orm", false], ['(?<a>m)\k', "mk", false],
+   ['^\x$', "x", true], ['^\u$', "u", true], ['^\u12$', "u12", true], ['^\x4$', "x4", true],
+   ['^\u{2}$', "uu", true], ['^[\u{2}]$', "2", true], ['^[\x]$', "x", true], ['^\\\\u{2}$', '\\uu', true],
+   ['^\u0041$', "A", true], ['^\x41$', "A", true], ['^\c$', '\\c', true], ['^[\c]$', "\\", true],
    ['(?<a>m)[\k]', "mk", false], ['(?<a>m)\k<b>', "mm", false], ["(?<a>m)\\k'a'", "mm", false]]
     .each do |pattern, text, result|
     it "finds #{pattern} in #{text.inspect}: #{result}" do
@@ -116,6 +119,40 @@ RSpec.describe "rollout strategies conformance" do
       %w[2020-02-29 2021-05-05T23:59:59Z 2021-05-05T10:00:00+23:59].each do |text|
         %w[DATE DATETIME].each { |type| expect(matches?(type, "NOT_EQUALS", "1999-01-01", text)).to be(true), text }
       end
+    end
+  end
+
+  it "reads old dates by the Gregorian calendar, as JavaScript does" do
+    expect(matches?("DATE", "EQUALS", "1582-10-10", "1582-10-10")).to be(true)
+    expect(matches?("DATETIME", "EQUALS", "1582-10-10T00:00:00Z", "1582-10-10")).to be(true)
+    expect(matches?("DATE", "NOT_EQUALS", "1999-01-01", "1500-02-29")).to be(false)
+  end
+
+  # percentage_key_for: a list is never "no value", but a value that JavaScript takes as false is
+  it "makes the percentage key from lists and single values" do
+    strategy = Struct.new(:percentage_attributes) { def percentage_attributes? = true }.new(["country"])
+    { [] => "", [false] => "false", [0] => "0", [""] => "", [nil] => "", %w[isaan chago] => "isaan,chago",
+      0 => "<none>", false => "<none>", "" => "<none>", nil => "<none>", Float::NAN => "<none>",
+      "isaan" => "isaan" }.each do |value, key|
+      context = FeatureHub::Sdk::ClientContext.new(nil).country(value)
+      expect(FeatureHub::Sdk::Impl::ApplyFeature.determine_percentage_key(context, strategy)).to eq(key), value.inspect
+      context = FeatureHub::Sdk::ClientContext.new(nil).country(["fiona"]).country(value)
+      expect(FeatureHub::Sdk::Impl::ApplyFeature.determine_percentage_key(context, strategy)).to eq(key), value.inspect
+    end
+  end
+
+  # from node-semver 7.8.1
+  it "reads a range as node-semver does" do
+    { "==1.2.3" => false, "=1.2.3" => true, ">==1.2.3" => false, "=v1.2.3" => true, "vv1.2.3" => false,
+      "v=1.2.3" => false, "^=1.2.3" => true, "~=1.2.3" => true, "^ v1.2.3" => true, "==1.2.3 - 2" => false,
+      "v1.2.3 - 2" => true, "=1.2.3 - 2" => false }.each do |range, valid|
+      expect(matches?("SEMANTIC_VERSION", "INCLUDES", range, "1.2.3")).to be(valid), range
+      # one that is not a range is ignored
+      expect(matches?("SEMANTIC_VERSION", "EXCLUDES", range, "1.2.3")).to be(!valid), range
+    end
+    { "^1.2.x-beta" => false, "~1.2.x-beta" => false, "1.2.x-beta - 2" => false, "^1.2.0-beta" => true,
+      "~1.2.0-beta" => true, "1.2.0-beta - 2" => true }.each do |range, included|
+      expect(matches?("SEMANTIC_VERSION", "INCLUDES", range, "1.2.0-beta")).to be(included), range
     end
   end
 

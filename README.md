@@ -32,7 +32,7 @@ There are 3 ways to request feature updates via this SDK:
 
 - **Passive polling client (GET request)**
 
-  Requests updates only when a feature is asked for and the interval has passed since the last request. Useful for applications that are often idle, or where background threads are a problem.
+  Requests updates when it starts (`config.init`, or building the first context), and after that only when a feature is asked for and the interval has passed since the last request. Useful for applications that are often idle, or where background threads are a problem.
 
 Streaming and active polling run in the background. With passive polling, the call that asks for the feature waits for the request.
 
@@ -83,23 +83,33 @@ class App < Sinatra::Base
 end
 ```
 
-To use the polling client instead of SSE:
+To use the polling client instead of SSE, choose it before calling `init`:
 
 ```ruby
+config = FeatureHub::Sdk::FeatureHubConfig.new(
+  ENV.fetch("FEATUREHUB_EDGE_URL"),
+  [ENV.fetch("FEATUREHUB_CLIENT_API_KEY")]
+)
 config.use_polling_edge_service(30)
+config.init
+```
+
+If the config is already connected, it keeps that connection until you call `config.force_new_edge_service.poll`.
+
+```ruby
 # OR — reads FEATUREHUB_CONNECT_INTERVAL env var, defaults to 30 seconds
 config.use_polling_edge_service
 ```
 
-To poll only when a feature is asked for, at most every 30 seconds (it has to be 0 or at least 5):
+To poll only when a feature is asked for, at most every 30 seconds (it has to be 0 or at least 5), again before `init`:
 
 ```ruby
 config.use_passive_polling_edge_service(30)
 ```
 
-Only features asked for through a context, `config.feature` or `config.value` cause a request, not those from `config.repository` or a feature you have kept. If FeatureHub is slow, the call waits for up to `FEATUREHUB_POLLING_REQ_TIMEOUT`; if the request fails, the features stay as they were until the interval has passed again.
+`init` and building a context make a request too, if there has not been one yet or the interval has passed. Otherwise only features asked for through a context, `config.feature` or `config.value` cause a request, not those from `config.repository` or a feature you have kept. If FeatureHub is slow, the call waits for up to `FEATUREHUB_POLLING_REQ_TIMEOUT`; if the request fails, the features stay as they were until the interval has passed again.
 
-`config.use_streaming_edge_service` streams, whatever the environment variables say.
+`config.use_streaming_edge_service`, also before `init`, streams, whatever the environment variables say.
 
 #### Environment variables
 
@@ -364,7 +374,7 @@ repository.value("SUBMIT_COLOR_BUTTON")   # => "green"
 
 The file path defaults to the `FEATUREHUB_LOCAL_YAML` environment variable, or `featurehub-features.yaml`. Complex values (hashes, arrays) are serialised to a JSON string and stored as a `JSON` feature type. Pass `logger:` to be told why a file could not be read.
 
-If you also connect to FeatureHub, its features replace those from the file when they arrive.
+If you also connect to FeatureHub, its features replace those from the file when they arrive. A `LocalYamlStore` created after that is ignored, with a warning in the log. To override FeatureHub's features, use `LocalYamlValueInterceptor`.
 
 ## Caching feature state in Redis
 

@@ -3,8 +3,9 @@
 module FeatureHub
   module Sdk
     module Impl
-      # Replaces the backoff of SSE::Client, whose longest delay and multiplier cannot be set. It has the same methods,
-      # and as there, half of each delay is random and a connection that lasts a minute starts the delays again.
+      # Replaces the backoff of SSE::Client, whose longest delay and multiplier cannot be set, and which reconnects in a
+      # tight loop if the server says retry: 0. It has the same methods, and as there, half of each delay is random and
+      # a connection that lasts a minute starts the delays again.
       class SseBackoff
         INITIAL = 1.0
         MAXIMUM = 30.0
@@ -13,8 +14,10 @@ module FeatureHub
         MINIMUM = 0.1
         RESET_AFTER = 60
 
-        # Changed by the server's retry: field
-        attr_accessor :base_interval
+        # The least the server's retry: field can ask for, as in featurehub-protocol.yaml
+        SERVER_MINIMUM = 1.0
+
+        attr_reader :base_interval
 
         def initialize(initial: nil, maximum: nil, multiplier: nil)
           @base_interval = initial || INITIAL
@@ -22,6 +25,11 @@ module FeatureHub
           @multiplier = multiplier || MULTIPLIER
           @attempts = 0
           @connected_at = nil
+        end
+
+        # Called with the server's retry: field, in seconds
+        def base_interval=(seconds)
+          @base_interval = [seconds, SERVER_MINIMUM].max
         end
 
         def next_interval

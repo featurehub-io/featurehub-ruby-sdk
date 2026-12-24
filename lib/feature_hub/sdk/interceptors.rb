@@ -52,7 +52,10 @@ module FeatureHub
 
       # An environment variable is always a string. One that is not a number does not override a number.
       def convert(found, type)
-        return [false, nil] if type == FeatureValueType::NUMBER && Float(found, exception: false).nil?
+        if type == FeatureValueType::NUMBER
+          number = Float(found, exception: false)
+          return [!number.nil?, number]
+        end
 
         [true, InterceptorValue.new(found).cast(type)]
       end

@@ -72,8 +72,11 @@ module FeatureHub
       # ISO-8601 to the second.
       def wire_value(value)
         case value
-        when Float
-          js_number(value)
+        when Integer
+          value.to_s
+        when Numeric
+          # a BigDecimal, say, which is written 0.1234567e5
+          js_number(value.to_f)
         when Time
           value.getutc.iso8601
         when DateTime

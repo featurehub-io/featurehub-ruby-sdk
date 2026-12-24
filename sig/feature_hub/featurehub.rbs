@@ -245,6 +245,8 @@ module FeatureHub
 
       attr_reader load_count: Integer
 
+      attr_reader connection: Integer
+
       def initialize: (apply_features: nil | ApplyFeatures) -> void
 
       def apply: (strategies: Array[RolloutStrategy], key: String, feature_id: String, context: ClientContext) -> Applied
@@ -279,6 +281,8 @@ module FeatureHub
       def mark_environment_stale: -> void
 
       def new_connection: -> void
+
+      def connection_ended: (Integer connection, Symbol event) -> void
 
       def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
 
@@ -319,6 +323,10 @@ module FeatureHub
       def clear: -> ClientContext
 
       def get_attr: (key: String | Symbol, ?default_val: ContextAttributeScalar?) -> Array[ContextAttributeScalar]
+
+      def list?: (key: String | Symbol) -> bool
+
+      def empty_list?: (key: String | Symbol) -> bool
 
       def default_percentage_key: -> String?
 

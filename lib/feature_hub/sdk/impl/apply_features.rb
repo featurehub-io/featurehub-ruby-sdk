@@ -70,19 +70,24 @@ module FeatureHub
 
         def self.determine_percentage_key(context, rsi)
           if rsi.percentage_attributes?
-            rsi.percentage_attributes.map { |attr| percentage_text(context.get_attr(attr, "<none>")) }.join("$")
+            rsi.percentage_attributes.map { |attr| percentage_text(context, attr) }.join("$")
           else
             context.default_percentage_key
           end
         end
 
-        # a value that JavaScript takes as false is no value
-        def self.percentage_text(values)
-          return "<none>" if values.empty? || [[""], [0], [0.0], [false]].include?(values)
+        # a value that JavaScript takes as false is no value, but a list always is one, even without values
+        def self.percentage_text(context, attr)
+          values = context.get_attr(attr, "<none>")
+          return "<none>" if values.all? { |value| js_false?(value) } && !context.list?(attr)
 
           values.map { |value| ContextHeader.wire_value(value) }.join(",")
         end
-        private_class_method :percentage_text
+
+        def self.js_false?(value)
+          value == false || value == "" || (value.is_a?(Numeric) && (value.zero? || value.to_f.nan?))
+        end
+        private_class_method :percentage_text, :js_false?
 
         private
 
@@ -90,7 +95,9 @@ module FeatureHub
         def current_time(context, attr)
           return [] unless %w[DATE DATETIME].include?(attr.field_type)
 
-          !context.attribute?(attr.field_name) || attr.field_name.casecmp?("now") ? [Time.now.utc] : []
+          absent = !context.attribute?(attr.field_name) ||
+                   (attr.field_name.casecmp?("now") && context.empty_list?(attr.field_name))
+          absent ? [Time.now.utc] : []
         end
 
         # An exclusion needs every supplied value to match, so that none of them is excluded; the others need one.

@@ -113,6 +113,9 @@ module FeatureHub
 
             return "k"
           end
+          # without the letter or hex digits that have to follow
+          return token[1] if ["\\x", "\\u"].include?(token)
+          return "\\\\c" if token == "\\c"
 
           ONLY_THEMSELVES.match?(token) ? token[1] : token
         end

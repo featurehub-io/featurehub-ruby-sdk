@@ -77,7 +77,8 @@ RSpec.describe FeatureHub::Sdk::ConnectionSettings do
 
   it "reads the streaming timeouts and delays" do
     expect(settings.sse_options).to eq({})
-    expect(settings.sse_backoff).to be_nil
+    # SSE::Client's own would reconnect in a tight loop if the server says retry: 0
+    expect(settings.sse_backoff).to be_a(FeatureHub::Sdk::Impl::SseBackoff)
     with_env("FEATUREHUB_SSE_CONNECT_TIMEOUT" => "4s", "FEATUREHUB_SSE_READ_TIMEOUT" => "6m",
              "FEATUREHUB_SSE_INITIAL_RETRY_DELAY" => "0") do
       expect(settings.sse_options).to eq(connect_timeout: 4, read_timeout: 360, reconnect_time: 0.1)
@@ -88,11 +89,10 @@ RSpec.describe FeatureHub::Sdk::ConnectionSettings do
   end
 
   it "ignores a multiplier that is not a number of at least 1" do
-    %w[0.5 2x -1].each do |text|
-      with_env("FEATUREHUB_SSE_BACKOFF_MULTIPLIER" => text) { expect(settings.sse_backoff).to be_nil }
-    end
-    %w[1 1.5].each do |text|
-      with_env("FEATUREHUB_SSE_BACKOFF_MULTIPLIER" => text) { expect(settings.sse_backoff).not_to be_nil }
+    { "0.5" => 2, "2x" => 2, "-1" => 2, "1" => 1, "1.5" => 1.5 }.each do |text, multiplier|
+      with_env("FEATUREHUB_SSE_BACKOFF_MULTIPLIER" => text) do
+        expect(settings.sse_backoff.instance_variable_get(:@multiplier)).to eq(multiplier)
+      end
     end
   end
 end
@@ -110,8 +110,16 @@ RSpec.describe FeatureHub::Sdk::Impl::SseBackoff do
 
   it "never reconnects in a tight loop, whatever the server says" do
     backoff = described_class.new
-    backoff.base_interval = 0.001
-    expect(backoff.next_interval).to eq(0.1)
+    allow(backoff).to receive(:rand).and_return(0.0)
+    [0.0, 0.001].each do |retry_field|
+      backoff.base_interval = retry_field
+      # the least a server can ask for is 1 second, half of which is random
+      expect(Array.new(1100) { backoff.next_interval }.minmax).to eq([0.5, 15])
+      backoff = described_class.new
+      allow(backoff).to receive(:rand).and_return(0.0)
+    end
+    expect(described_class.new(initial: 0.1).tap { |b| allow(b).to receive(:rand).and_return(0.0) }.next_interval)
+      .to eq(0.1)
   end
 
   it "starts again after a connection that lasted, but not after one that did not" do

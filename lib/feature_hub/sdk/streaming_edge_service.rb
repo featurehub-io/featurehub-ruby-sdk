@@ -82,7 +82,7 @@ module FeatureHub
         closed = @client_closed = Concurrent::Event.new
         @sse_client = SSE::Client.new(@url, **options) do |client|
           end_when_closed(client, closed)
-          use_backoff(client, backoff) if backoff
+          use_backoff(client, backoff)
           client.on_event { |event| process_event(event) }
           client.on_error { |error| process_error(error) }
         end
@@ -116,6 +116,9 @@ module FeatureHub
       end
 
       def process_event(event)
+        # there may be another connection by now
+        return if @closed
+
         case event.type.to_sym
         when :features
           notify_features(event.type, JSON.parse(event.data), "streaming", nil)
@@ -130,6 +133,7 @@ module FeatureHub
 
       # A 4xx means the key is not accepted, and asking again will not change that. The client retries anything else.
       def process_error(error)
+        return if @closed
         return unless error.is_a?(SSE::Errors::HTTPStatusError) && (400..499).cover?(error.status)
 
         fail_permanently("API key rejected with status #{error.status}")
@@ -139,7 +143,7 @@ module FeatureHub
         @logger&.error("featurehub: #{reason}, stopping streaming")
         # first, as listeners may ask for another connection
         stop
-        @repository.notify("failure", nil, "streaming")
+        notify_failed("failure", "streaming")
       end
 
       # The key alone means these are the last features there will be, whatever its value
@@ -147,7 +151,7 @@ module FeatureHub
         return unless json_data.is_a?(Hash) && json_data.key?("edge.stale")
 
         stop
-        @repository.mark_environment_stale
+        notify_stale
       end
     end
   end

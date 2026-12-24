@@ -13,6 +13,8 @@ module FeatureHub
 
       # load_count changes whenever the features held are replaced by those of another context
       attr_reader :features, :load_count
+      # changes with each new connection
+      attr_reader :connection
 
       def initialize(apply_features = nil, logger = nil)
         super()
@@ -29,6 +31,7 @@ module FeatureHub
         # the header of the context whose features these are; nil if no connection has given any
         @loaded_for = nil
         @load_count = 0
+        @connection = 0
         # the header of the context that was built last; empty if there has been none on this connection
         @current_context = ""
         @logger = logger
@@ -58,7 +61,8 @@ module FeatureHub
         @update_lock.synchronize do
           return false unless current_context?(header)
 
-          if status.to_s == "features"
+          # anything else is ignored, and leaves the features held as those of whichever context they were
+          if status.to_s == "features" && data.is_a?(Array)
             load_for(header.to_s) { apply_update(status, data, source) }
           else
             apply_update(status, data, source)
@@ -99,9 +103,20 @@ module FeatureHub
       end
 
       def mark_environment_stale
-        return unless connection_event(:environment_stale)
+        warn_stale if connection_event(:environment_stale)
+      end
 
-        @logger&.warn("[featurehubsdk] the environment is stale, so its features will not be updated again")
+      # Called by a connection when there will be no more updates from it, with :connection_failed or
+      # :environment_stale. One that has been replaced says nothing about the new one.
+      def connection_ended(connection, event)
+        listeners = @update_lock.synchronize do
+          return unless connection == @connection
+
+          @ready = false if event == :connection_failed
+          record_event(event)
+        end
+        warn_stale if listeners && event == :environment_stale
+        tell_all(listeners, event)
       end
 
       # Calls the listener with :connection_failed or :environment_stale when either happens, once for each connection,
@@ -122,6 +137,7 @@ module FeatureHub
       # Called when there is a new connection, as what happened to the last one no longer applies
       def new_connection
         @update_lock.synchronize do
+          @connection += 1
           @connection_events = []
           @current_context = ""
         end
@@ -236,6 +252,10 @@ module FeatureHub
         end
       end
 
+      def warn_stale
+        @logger&.warn("[featurehubsdk] the environment is stale, so its features will not be updated again")
+      end
+
       def tell_all(listeners, event)
         listeners&.each { |listener| tell(listener, event) }
       end
@@ -254,7 +274,7 @@ module FeatureHub
           return
         end
 
-        return if data.nil?
+        return if data.nil? || (status.to_sym == :features && too_late?(source))
 
         @revision += 1
         case status.to_sym
@@ -267,7 +287,7 @@ module FeatureHub
           data = data.select { |feature| valid_feature?(feature, source) }
           update_features(data, only_source, !STORE_SOURCES.include?(source))
           # another process's features, from a shared store, came from FeatureHub too, but a file's did not
-          @feature_hub_set = !STORE_SOURCES.include?(source) || (@feature_hub_set && !YAML_SOURCES.include?(source))
+          @feature_hub_set ||= !STORE_SOURCES.include?(source)
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
           @ready = true
           notify_raw_listeners_async { |l| l.process_updates(data, source) }
@@ -287,6 +307,14 @@ module FeatureHub
           notify_raw_listeners_async { |l| l.delete_feature(data, source) }
           @logger&.debug("[featurehubsdk] delete from #{source} are #{data}")
         end
+      end
+
+      # A file's features would remove FeatureHub's, which it need not send again
+      def too_late?(source)
+        return false unless @feature_hub_set && YAML_SOURCES.include?(source)
+
+        @logger&.warn("[featurehubsdk] ignored the features from #{source}, as FeatureHub has sent its own")
+        true
       end
 
       def delete_feature(data)

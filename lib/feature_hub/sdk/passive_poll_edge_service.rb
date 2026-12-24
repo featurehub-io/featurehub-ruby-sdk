@@ -19,7 +19,13 @@ module FeatureHub
         return unless stale?
 
         # one request at a time; those who waited for it find the features fresh
-        @request_lock.synchronize { request if stale? }
+        return unless enter_request_lock
+
+        begin
+          request if stale?
+        ensure
+          @request_lock.exit
+        end
       end
 
       def update_interval(interval)
@@ -36,6 +42,17 @@ module FeatureHub
       end
 
       private
+
+      # Waits for no longer than a request may take, as there can be several to wait for. Returns whether it is held.
+      def enter_request_lock
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        until @request_lock.try_enter
+          return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) - started >= @timeout
+
+          sleep(0.01)
+        end
+        true
+      end
 
       # Whatever the interval
       def fetch_context

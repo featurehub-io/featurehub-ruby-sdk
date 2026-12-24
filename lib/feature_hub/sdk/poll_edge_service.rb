@@ -133,6 +133,8 @@ module FeatureHub
       # Returns whether it is a different context
       def use_context(new_header)
         @context_lock.synchronize do
+          # together, so that they always agree on which is the current one
+          @repository.context_changed(new_header) if @repository.respond_to?(:context_changed)
           return false if new_header == @context
 
           # the ETag is of the features for the old context
@@ -234,7 +236,7 @@ module FeatureHub
             success(resp, context)
           when 236
             success(resp, context)
-            @repository.mark_environment_stale if stop_for(context) && !@cancel
+            notify_stale if stop_for(context) && !@cancel
           when 400..499 # the key is not accepted, and asking again will not change that
             rejected(resp.status, context)
           when 503 # dacha busy
@@ -260,7 +262,7 @@ module FeatureHub
 
         @logger&.error("featurehub: API key rejected with status #{status}, stopping polling")
         # if closed, it is no longer the repository's connection
-        @repository.notify("failed", nil, "polling") unless closed
+        notify_failed("failed", "polling") unless closed
       end
 
       def success(resp, context)
@@ -269,9 +271,9 @@ module FeatureHub
           # the context changed while waiting, so another request is on its way for the new one
           return if context != @context
 
-          notify_features("features", features, "polling", context)
+          used = notify_features("features", features, "polling", context)
           # an application's own repository could have changed it
-          return if context != @context
+          return if !used || context != @context
 
           @context_loaded = true
           # only once the features are in use, or the server would keep replying that nothing has changed

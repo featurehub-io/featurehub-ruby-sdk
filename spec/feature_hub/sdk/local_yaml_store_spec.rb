@@ -61,7 +61,7 @@ RSpec.describe FeatureHub::Sdk::LocalYamlStore do
     end
 
     it "logs why a file cannot be used" do
-      ["flagValues: [", "flagValues: 7\n", "- juad\n"].each do |content|
+      ["flagValues: [", "flagValues: 7\n", "- juad\n", "flagValues: false\n", "false\n"].each do |content|
         with_yaml_file(content) do |path|
           logger = instance_double(Logger)
           expect(logger).to receive(:error).with(/unable to read features from #{path}/)
@@ -79,6 +79,39 @@ RSpec.describe FeatureHub::Sdk::LocalYamlStore do
                                        "value" => "fiona", "l" => false }])
       expect(repository.value("tofu")).to eq("fiona")
       expect(repository.feature("chago")).not_to be_exists
+    end
+
+    # feature-store.yaml yaml.store.after_featurehub
+    describe "created once there is a connection" do
+      let(:logger) { instance_double(Logger, debug: nil, warn: nil) }
+      let(:repository) { FeatureHub::Sdk::FeatureHubRepository.new(nil, logger) }
+      let(:listener) { instance_double(FeatureHub::Sdk::RawUpdateFeatureListener, process_updates: nil) }
+
+      def shop(source)
+        repository.notify("features", [{ "id" => "1", "key" => "tofu", "version" => 1, "type" => "STRING",
+                                         "value" => "fiona", "l" => false }], source)
+      end
+
+      def load_yaml
+        with_yaml_file("flagValues:\n  chago: 1\n") { |path| FeatureHub::Sdk::LocalYamlStore.new(repository, path) }
+        sleep(0.01) until repository.settled_revision
+      end
+
+      it "changes nothing if FeatureHub has sent its features, and says so" do
+        shop("polling")
+        repository.register_raw_update_listener(listener)
+        load_yaml
+        expect([repository.value("tofu"), repository.value("chago")]).to eq(["fiona", nil])
+        expect(listener).not_to have_received(:process_updates)
+        expect(logger).to have_received(:warn).with(/local-yaml/)
+      end
+
+      it "is used if FeatureHub only rejected the key, or the features came from a shared store" do
+        repository.notify("failed", nil, "polling")
+        shop("redis-store")
+        load_yaml
+        expect([repository.value("tofu"), repository.value("chago"), repository.ready?]).to eq([nil, 1.0, true])
+      end
     end
 
     describe "feature state shape" do
@@ -122,6 +155,11 @@ RSpec.describe FeatureHub::Sdk::LocalYamlStore do
 
       it "loads a map that cannot be JSON without a value, and the other features" do
         fs = captured_features("flagValues:\n  tofu: {a: .nan}\n  chago: 1\n")
+        expect(fs.map { |f| [f["type"], f["value"]] }).to eq([["JSON", nil], ["NUMBER", 1.0]])
+      end
+
+      it "loads a map that contains itself without a value, and the other features" do
+        fs = captured_features("flagValues:\n  tofu: &tofu {a: *tofu}\n  chago: 1\n")
         expect(fs.map { |f| [f["type"], f["value"]] }).to eq([["JSON", nil], ["NUMBER", 1.0]])
       end
 

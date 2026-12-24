@@ -18,10 +18,10 @@ module FeatureHub
         value.is_a?(Date) && !value.is_a?(DateTime) ? value.iso8601 : ContextHeader.wire_value(value)
       end
 
-      # The value as JSON text, or nil if it cannot be (it has .nan or .inf in it)
+      # The value as JSON text, or nil if it cannot be (it has .nan, .inf or itself in it)
       def self.json(value)
         value.to_json
-      rescue JSON::GeneratorError
+      rescue JSON::JSONError
         nil
       end
 
@@ -36,8 +36,10 @@ module FeatureHub
         return nil unless File.exist?(@path)
 
         # YAML reads an unquoted 2026-01-31 as a date
-        data = YAML.safe_load_file(@path, permitted_classes: [Date, Time], aliases: true) || {}
-        values = data.is_a?(Hash) ? data["flagValues"] || {} : nil
+        data = YAML.safe_load_file(@path, permitted_classes: [Date, Time], aliases: true)
+        data = {} if data.nil?
+        values = data["flagValues"] if data.is_a?(Hash)
+        values = {} if values.nil? && data.is_a?(Hash)
         raise ArgumentError, "flagValues is not a map" unless values.is_a?(Hash)
 
         values.transform_keys(&:to_s)

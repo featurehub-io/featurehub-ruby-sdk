@@ -39,6 +39,7 @@ RSpec.describe FeatureHub::Sdk::EnvironmentInterceptor do
   it "gives a number, and ignores what is not one" do
     expect(overridden("NUMBER", 1, "2.5").number).to eq(2.5)
     expect(overridden("NUMBER", 1, "fwend").number).to eq(1)
+    expect(overridden("NUMBER", 1, "0x10").number).to eq(16.0)
   end
 
   it "gives strings and JSON as they are" do

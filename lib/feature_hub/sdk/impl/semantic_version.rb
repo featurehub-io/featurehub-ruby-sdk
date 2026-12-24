@@ -68,7 +68,7 @@ module FeatureHub
       # hyphen ranges, x-ranges, tildes and carets.
       class SemanticVersionRange
         PART = /#{SemanticVersion::NUMBER}|[xX*]/
-        PARTIAL = /[v=\s]*(#{PART})(?:\.(#{PART})(?:\.(#{PART})(?:-(#{SemanticVersion::IDENTIFIERS}))?
+        PARTIAL = /([v=\s]*)(#{PART})(?:\.(#{PART})(?:\.(#{PART})(?:-(#{SemanticVersion::IDENTIFIERS}))?
                    (?:\+#{SemanticVersion::IDENTIFIERS})?)?)?/x
         HYPHEN = /\A#{PARTIAL}\s+-\s+#{PARTIAL}\z/
         COMPARATOR = /\A(\^|~>?|[<>]?=?)#{PARTIAL}\z/
@@ -87,21 +87,31 @@ module FeatureHub
         def self.parse_set(text)
           hyphen = HYPHEN.match(text)
           if hyphen
-            return valid_prereleases?(hyphen[4], hyphen[8]) ? hyphen_range(hyphen.captures) : nil
+            from = hyphen.captures[0..4]
+            to = hyphen.captures[5..9]
+            return nil unless valid_prereleases?(from.last, to.last) && plain?(*from) && (to.last || plain?(*to))
+
+            return hyphen_range(from.drop(1), to.drop(1))
           end
 
-          tokens = text.gsub(/(\^|~>?|[<>]=?|=)\s+/, '\1').split
+          tokens = text.gsub(/(?<![<>=~^])(\^|~>?|[<>]=?|=)\s+/, '\1').split
           comparators = tokens.map do |token|
             match = COMPARATOR.match(token)
-            return nil if match.nil? || !valid_prereleases?(match[5])
+            return nil if match.nil? || !valid_prereleases?(match[6])
+            return nil unless match[1].match?(/[~^]/) || plain?(*match.captures[1..])
 
-            expand(match[1], *match.captures[1..])
+            expand(match[1], *match.captures[2..])
           end
           comparators.flatten(1)
         end
 
         def self.valid_prereleases?(*texts)
           texts.compact.all? { |text| SemanticVersion.valid_prerelease?(text.split(".")) }
+        end
+
+        # A whole version has at most a v before it. node-semver lets one that is not have any number of v and =.
+        def self.plain?(prefix, *parts, _prerelease)
+          numbers_of(*parts).size < 3 || ["", "v"].include?(prefix)
         end
 
         def self.expand(operator, major, minor, patch, prerelease)
@@ -123,13 +133,13 @@ module FeatureHub
 
           # the leftmost part that is not zero may not change
           fixed = numbers.index { |n| !n.zero? } || (numbers.size - 1)
-          [[">=", lowest(numbers, prerelease)], ["<", after(numbers[0..fixed])]]
+          [[">=", lowest_of(numbers, prerelease)], ["<", after(numbers[0..fixed])]]
         end
 
         def self.tilde(numbers, prerelease)
           return [] if numbers.empty?
 
-          [[">=", lowest(numbers, prerelease)], ["<", after(numbers[0..1])]]
+          [[">=", lowest_of(numbers, prerelease)], ["<", after(numbers[0..1])]]
         end
 
         def self.simple(operator, numbers, prerelease)
@@ -148,12 +158,12 @@ module FeatureHub
           end
         end
 
-        def self.hyphen_range(parts)
-          from = numbers_of(*parts[0..2])
-          to = numbers_of(*parts[4..6])
+        def self.hyphen_range(first, last)
+          from = numbers_of(*first[0..2])
+          to = numbers_of(*last[0..2])
           range = []
-          range << [">=", lowest(from, parts[3])] unless from.empty?
-          range << (to.size == 3 ? ["<=", lowest(to, parts[7])] : ["<", after(to)]) unless to.empty?
+          range << [">=", lowest_of(from, first[3])] unless from.empty?
+          range << (to.size == 3 ? ["<=", lowest(to, last[3])] : ["<", after(to)]) unless to.empty?
           range
         end
 
@@ -162,13 +172,18 @@ module FeatureHub
           SemanticVersion.new(numbers + ([0] * (3 - numbers.size)), prerelease&.split(".") || [])
         end
 
+        # A pre-release belongs to a whole version: 1.2.x-beta is 1.2.x
+        def self.lowest_of(numbers, prerelease)
+          lowest(numbers, (prerelease if numbers.size == 3))
+        end
+
         # Below every version, pre-releases included, that comes after those starting with these numbers
         def self.after(numbers)
           lowest(numbers[0..-2] + [numbers.last + 1], "0")
         end
 
         private_class_method :parse_set, :valid_prereleases?, :expand, :numbers_of, :caret, :tilde, :simple,
-                             :hyphen_range, :lowest, :after
+                             :hyphen_range, :lowest, :lowest_of, :after, :plain?
 
         def initialize(sets)
           @sets = sets

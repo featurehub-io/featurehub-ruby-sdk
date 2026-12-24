@@ -283,10 +283,7 @@ module FeatureHub
         @full_set = true
         @mutex.synchronize do
           # if there has been a write since, the next refresh reads again
-          next unless remembered == @remembered
-
-          remember(features, sha)
-          @known_features = with_given_up(features)
+          remember(features, sha) if remembered == @remembered
         end
         true
       end
@@ -355,7 +352,9 @@ module FeatureHub
         end
         if done && features
           sha = sha_of(features)
-          @unwritten = without(@unwritten, ids_of(features))
+          written = ids_and_features(features)
+          # an older copy in the store does not count
+          @unwritten = @unwritten.reject { |f| written[f["id"]] && version_of(written[f["id"]]) >= version_of(f) }
           @unremoved = []
           # if the repository does not have something merged from another process, the next refresh must give it that
           remember(features, sha_of(@repository.extract_feature_state) == sha ? sha : nil)
@@ -363,10 +362,17 @@ module FeatureHub
         done
       end
 
+      # These are what to write again if the store loses them. A feature that has the same version as this process's
+      # stays as FeatureHub sent it: the stored one may be from before it was renamed.
       def remember(features, sha)
         @last_sha = sha
         @remembered += 1
         @last_features = features
+        held = ids_and_features(@known_features || [])
+        @known_features = with_given_up(features).map do |feature|
+          other = held[feature["id"]]
+          other && version_of(other) == version_of(feature) ? other : feature
+        end
       end
 
       # What an update is added to if the store holds nothing; nil to write nothing

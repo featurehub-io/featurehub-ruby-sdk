@@ -213,7 +213,8 @@ RSpec.describe FeatureHub::Sdk::Impl::ApplyFeature do
         expect(evaluated.call("shop", { shop: [nil] })).to eq(false)
         expect(evaluated.call("country", { country: [] })).to eq(false)
         expect(evaluated.call("country", { country: nil })).to eq(true)
-        expect(evaluated.call("now", { now: [nil] })).to eq(true)
+        expect(evaluated.call("now", { now: [] })).to eq(true)
+        expect(evaluated.call("now", { now: [nil] })).to eq(false)
       end
     end
 

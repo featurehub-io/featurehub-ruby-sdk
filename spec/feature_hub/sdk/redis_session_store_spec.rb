@@ -347,6 +347,37 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
       expect(stored).to eq([orm])
     end
 
+    # feature-store.yaml redis_store.write.known_after_a_write
+    it "is not given a feature that another process had removed" do
+      store
+      seed([orm])
+      store.process_update(feature("orm", 2), "streaming")
+      client.flushdb
+      store.process_update(feature("orm", 3), "streaming")
+      expect(stored_versions).to eq("orm" => 3)
+    end
+
+    it "is given one that could not be written, and one that another process had added" do
+      store
+      allow(client).to receive(:multi).and_raise("Fwend")
+      store.process_update(feature("ling", 2), "streaming")
+      allow(client).to receive(:multi).and_call_original
+      seed([ling, orm, tofu])
+      store.process_update(feature("orm", 2), "streaming")
+      client.flushdb
+      store.process_update(feature("orm", 3), "streaming")
+      expect(stored_versions).to eq("ling" => 2, "orm" => 3, "tofu" => 1)
+    end
+
+    it "is given a feature with the key FeatureHub sent, though the stored one had another" do
+      renamed = ling.merge("key" => "lingling")
+      store.process_updates([renamed, orm], "polling")
+      store.process_update(feature("orm", 2), "streaming")
+      client.flushdb
+      store.process_update(feature("orm", 3), "streaming")
+      expect(stored).to include(renamed)
+    end
+
     it "changes nothing on refresh" do
       store
       client.flushdb

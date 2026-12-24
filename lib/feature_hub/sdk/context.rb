@@ -29,6 +29,8 @@ module FeatureHub
       def initialize(repo, attrs = nil)
         @repo = repo
         @attributes = {}
+        # those given as lists, which are not the same as one value for a percentage
+        @lists = Set.new
         assign(attrs) if attrs
       end
 
@@ -70,7 +72,7 @@ module FeatureHub
         if [nil, "", {}].include?(values)
           @attributes.delete(key.to_sym)
         else
-          @attributes[key.to_sym] = as_list(values)
+          store(key.to_sym, values)
         end
 
         self
@@ -101,6 +103,16 @@ module FeatureHub
       # Whether the context has the attribute, even if only as a list without values
       def attribute?(key)
         @attributes.key?(key.to_sym)
+      end
+
+      # Whether the attribute was given as a list
+      def list?(key)
+        attribute?(key) && @lists.include?(key.to_sym)
+      end
+
+      # Whether the attribute was given as a list with nothing in it, not even nil
+      def empty_list?(key)
+        @attributes[key.to_sym] == []
       end
 
       def default_percentage_key
@@ -162,11 +174,13 @@ module FeatureHub
       private
 
       def set(key, value)
-        value.nil? ? @attributes.delete(key) : @attributes[key] = as_list(value)
+        value.nil? ? @attributes.delete(key) : store(key, value)
       end
 
-      def as_list(value)
-        value.is_a?(Array) ? value : [value]
+      def store(key, value)
+        list = value.is_a?(Array)
+        list ? @lists.add(key) : @lists.delete(key)
+        @attributes[key] = list ? value : [value]
       end
 
       # A config gives a Proc for its connection at the time, which is nil once it is closed

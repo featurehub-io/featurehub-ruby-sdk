@@ -13,6 +13,8 @@ module FeatureHub
         @api_keys = api_keys
         @edge_url = edge_url
         @logger = logger
+        # which of the repository's connections this is
+        @connection = repository.connection if repository.respond_to?(:connection)
       end
 
       # abstract
@@ -27,13 +29,32 @@ module FeatureHub
       # Called when a feature is asked for: only passive polling does anything
       def refresh_if_stale; end
 
-      # Gives the repository a context's features. An application's own repository need not know about contexts.
+      # Gives the repository a context's features. Returns false if they are not used, as the context has changed. An
+      # application's own repository need not know about contexts.
       def notify_features(type, features, source, context)
-        return @repository.notify(type, features, source) unless @repository.respond_to?(:load_for)
+        return @repository.notify_for(context.to_s, type, features, source) if @repository.respond_to?(:notify_for)
 
-        @repository.load_for(context.to_s) { @repository.notify(type, features, source) }
+        if @repository.respond_to?(:load_for)
+          @repository.load_for(context.to_s) { @repository.notify(type, features, source) }
+        else
+          @repository.notify(type, features, source)
+        end
+        true
       end
-      private :notify_features
+
+      # Says that there will be no more updates, unless there is another connection by now
+      def notify_failed(status, source)
+        return @repository.notify(status, nil, source) unless @connection
+
+        @repository.connection_ended(@connection, :connection_failed)
+      end
+
+      def notify_stale
+        return @repository.mark_environment_stale unless @connection
+
+        @repository.connection_ended(@connection, :environment_stale)
+      end
+      private :notify_features, :notify_failed, :notify_stale
 
       # An application's own edge service need not be one of these. If it fails, the features held are used.
       def self.refresh(edge, logger = nil)

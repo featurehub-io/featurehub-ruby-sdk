@@ -67,6 +67,18 @@ RSpec.describe "the requests of a server-evaluated context" do
         expect([old.join(2), new.join(2)]).to eq([old, new])
       end
 
+      it "do not make the repository ready for the old attributes, between the change and its request" do
+        old = Thread.new { context.country("isaan").build }
+        wait_until { sent.size == 2 }
+        config.repository.context_changed("country=bangkok")
+        config.repository.not_ready!
+        answers["isaan"] << 200
+        old.join(5)
+        expect(config.repository).not_to be_ready
+        answers["bangkok"] << 200
+        expect(context.country("bangkok").build.string("shop")).to eq("country=bangkok")
+      end
+
       # conformance: context-and-sha-match
       it "say the same context in the header and in the contextSha" do
         answers.each_value { |queue| 100.times { queue << 200 } }
@@ -151,6 +163,17 @@ RSpec.describe "the requests of a server-evaluated context" do
       receivers.last.mark_environment_stale
       receivers.last.notify("failed", nil)
       expect(Array.new(2) { events.pop }).to eq(%i[environment_stale connection_failed])
+    end
+
+    it "stay the old attributes' if what arrives for the new ones is not features" do
+      %w[isaan bangkok].each do |name|
+        context.country(name).build
+        receivers.last.notify("features", [shop("isaan's")]) if name == "isaan"
+      end
+      [nil, "juad", {}].each { |data| receivers.last.notify("features", data) }
+      expect([context.string("shop"), repository.ready?]).to eq([nil, false])
+      receivers.last.notify("features", [])
+      expect(repository).to be_ready
     end
 
     it "are used again if the context changes back" do

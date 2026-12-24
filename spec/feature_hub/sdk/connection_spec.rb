@@ -401,6 +401,22 @@ RSpec.describe "connecting to FeatureHub" do
       expect(requests.size).to eq(1)
     end
 
+    it "gives the features held if another request is still being made at the end of the time a poll may take" do
+      service.instance_variable_set(:@timeout, 0.2)
+      config.init
+      clock[:at] += 30
+      lock = service.instance_variable_get(:@request_lock)
+      locked = Queue.new
+      done = Queue.new
+      holder = Thread.new { lock.synchronize { (locked << true) && done.pop } }
+      locked.pop
+      reader = Thread.new { config.value("shop") }
+      expect(reader.join(3)&.value).to eq("ling")
+    ensure
+      done << true
+      [holder, reader].each(&:join)
+    end
+
     it "stops for good when the key is rejected, or it is closed" do
       status[:is] = 401
       config.init
@@ -492,6 +508,27 @@ RSpec.describe "connecting to FeatureHub" do
       service.close
       service.send(:get_updates)
       expect([config.connection_failed?, config.repository.ready?]).to eq([false, true])
+    end
+
+    it "ignores a rejection that is only reported once there is another connection" do
+      service = config.init.get_or_create_edge_service
+      status[:is] = 401
+      allow(service).to receive(:stop_for).and_wrap_original do |original, *args, &block|
+        original.call(*args, &block).tap { config.force_new_edge_service }
+      end
+      service.send(:get_updates)
+      expect([config.connection_failed?, config.repository.ready?]).to eq([false, true])
+    end
+
+    it "ignores what a stream says once there is another connection" do
+      config.use_streaming_edge_service
+      retired = config.get_or_create_edge_service
+      config.force_new_edge_service
+      retired.send(:process_error, SSE::Errors::HTTPStatusError.new(401, "Fwend"))
+      retired.send(:process_event, SSE::StreamEvent.new(:config, '{"edge.stale":true}'))
+      retired.send(:process_event, SSE::StreamEvent.new(:features, JSON.generate([features[0].merge("key" => "juad")])))
+      expect([config.connection_failed?, config.environment_stale?]).to eq([false, false])
+      expect(config.repository.feature("juad")).not_to be_exists
     end
 
     it "tells a late listener at once, a failure first" do

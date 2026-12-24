@@ -8,7 +8,8 @@ New:
 - read-only mode: `FeatureHubConfig.read_only(api_key)` gets features only from a `RedisSessionStore` or
 `MemcacheSessionStore`. It makes no connection to FeatureHub, never writes to the store, and reads it every 5 seconds
 unless `refresh_timeout` is given. Another process has to keep the store up to date.
-- passive polling: `use_passive_polling_edge_service(interval)` polls only when a feature is asked for.
+- passive polling: `use_passive_polling_edge_service(interval)` polls when it starts, and after that only when a feature is
+asked for.
 - a polling interval of 0 polls once. It used to raise an error.
 - `FEATUREHUB_CONNECT_TYPE` and `FEATUREHUB_CONNECT_INTERVAL` choose how to connect, and `FEATUREHUB_POLLING_REQ_TIMEOUT`
 and the `FEATUREHUB_SSE_` variables set timeouts and retries, as in the other SDKs. `FEATUREHUB_POLL_INTERVAL`,
@@ -34,7 +35,8 @@ value of a multi-valued attribute was sent, too.
 SDK sends the same values for the same context: keys and values are encoded as JavaScript's `encodeURIComponent`
 does (a space is `%20`, no longer `+`), attributes are sorted, and an empty context sends `contextSha=0` and no
 header.
-- very small and very large numbers in the header are written as JavaScript writes them.
+- very small and very large numbers in the header are written as JavaScript writes them, and so is a `BigDecimal`: 12345.67,
+not 0.1234567e5.
 
 - fix: building a context that has the same attributes as the one before left the repository not ready. It now waits for
 the features if they are being fetched, and asks again if they could not be.
@@ -91,8 +93,10 @@ text, as FeatureHub reads it, so `1.5` is the version 1.5.0.
 - IP address rules support only IPv4: an IPv6 address or block never matches, "not equals" and "excludes" included.
 - regular expressions are read as JavaScript reads them, as in Edge. `^` and `$` are the ends of the whole value, not of a
 line, and patterns such as `^[\w-.]+$` or `^\k<a>$`, which never matched, now do. Ruby's own syntax, such as `(?i)`,
-never matches.
+never matches. One difference is left: `.` and `[^]` match an emoji, which is two characters in JavaScript.
 - a date or time that is not real, such as `24:00:00`, never matches.
+- fix: a percentage rollout by an attribute given as an empty list, or as a list of only `false`, `0` or `""`, was worked
+out as if there were no attribute.
 - the `sem_version` gem is no longer a dependency.
 
 Connecting to FeatureHub:
@@ -124,6 +128,7 @@ ETag again.
 - every 4xx response now stops polling or streaming for good, where only 400 and 404 stopped polling, and the next
 `build` started it again. `config.force_new_edge_service.poll` starts a new connection.
 - the polling interval is always the one you set. It is no longer changed by a `Cache-Control` header.
+- fix: a server that sent `retry: 0` made streaming reconnect without waiting. It now waits at least half a second.
 - fix: threads that created their first context at the same moment could each open a stream, and `config.close` closed
 only one. There is now one connection, however many threads start it.
 - fix: building a context after `config.close` connected again. Now nothing does, and a context made before
@@ -155,6 +160,7 @@ from FeatureHub.
 boolean, `42` for a string). Text that is not valid JSON does not override a JSON feature.
 - fix: `LocalYamlStore` gave its features a new id each time and version 1, so it could keep its value over FeatureHub's.
 Its features now have a fixed id for each key, and version 0. A key without a value is a string rather than JSON.
+- a `LocalYamlStore` created once FeatureHub has sent its features is ignored, and logs a warning.
 - a file that cannot be read is logged as an error, if there is a logger. When watching, a change of size is noticed, and
 deleting the file removes its overrides.
 

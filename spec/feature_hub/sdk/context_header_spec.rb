@@ -60,4 +60,14 @@ RSpec.describe FeatureHub::Sdk::ContextHeader do
       expect(described_class.wire_value(number)).to eq(text)
     end
   end
+
+  it "formats every kind of number as a double" do
+    # a Rails decimal column is a BigDecimal
+    decimal = Class.new(Numeric) do
+      def to_f = 12_345.67
+      def to_s = "0.1234567e5"
+    end
+    expect(described_class.wire_value(3r / 2)).to eq("1.5")
+    expect(described_class.x_featurehub_header(price: [decimal.new])).to eq("price=12345.67")
+  end
 end

@@ -98,15 +98,10 @@ module FeatureHub
           reconnect_time: retry_delay("FEATUREHUB_SSE_INITIAL_RETRY_DELAY") }.compact
       end
 
-      # How long to wait between attempts to connect a stream; nil to leave it to SSE::Client, as nothing is set
-      # that it has no option for
+      # How long to wait between attempts to connect a stream
       def sse_backoff
-        maximum = retry_delay("FEATUREHUB_SSE_MAX_RETRY_DELAY")
-        multiplier = backoff_multiplier
-        return nil unless maximum || multiplier
-
-        Impl::SseBackoff.new(initial: retry_delay("FEATUREHUB_SSE_INITIAL_RETRY_DELAY"), maximum: maximum,
-                             multiplier: multiplier)
+        Impl::SseBackoff.new(initial: retry_delay("FEATUREHUB_SSE_INITIAL_RETRY_DELAY"),
+                             maximum: retry_delay("FEATUREHUB_SSE_MAX_RETRY_DELAY"), multiplier: backoff_multiplier)
       end
 
       private
