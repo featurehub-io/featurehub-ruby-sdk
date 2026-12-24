@@ -12,20 +12,22 @@ module FeatureHub
       def initialize(repository, context)
         @repository = repository
         @context = context.to_s
+        # nil if it is not the current one already
+        @change = repository.change_of(@context)
       end
 
       # As FeatureHubRepository#notify. Returns whether the context is still the current one.
       def notify(status, data, source = "unknown")
-        @repository.notify_for(@context, status, data, source)
+        @repository.notify_for(@context, status, data, source, change: @change)
       end
 
       # As FeatureHubRepository#mark_environment_stale. Returns whether the context is still the current one.
       def mark_environment_stale
-        @repository.mark_environment_stale_for(@context)
+        @repository.mark_environment_stale_for(@context, change: @change)
       end
 
       def current?
-        @repository.current_context?(@context)
+        !@change.nil? && @repository.change_of(@context) == @change
       end
     end
   end

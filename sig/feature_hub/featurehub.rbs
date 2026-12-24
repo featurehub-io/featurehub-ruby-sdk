@@ -292,9 +292,13 @@ module FeatureHub
 
       def current_context?: (String header) -> bool
 
-      def notify_for: (String header, String status, untyped data, String source) -> bool
+      def notify_for: (String header, String status, untyped data, String source, ?change: Integer?) -> bool
 
-      def mark_environment_stale_for: (String header) -> bool
+      def change_of: (String header) -> Integer?
+
+      def self.feature?: (untyped feature) -> bool
+
+      def mark_environment_stale_for: (String header, ?change: Integer?) -> bool
 
       def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
     end
@@ -381,7 +385,13 @@ module FeatureHub
     class ServerEvalFeatureContext < ClientContext
       @edge: (EdgeService | ^() -> EdgeService?)?
 
-      def initialize: (InternalFeatureRepository repository, (EdgeService | ^() -> EdgeService?)? edge, ?untyped logger) -> void
+      def initialize: (InternalFeatureRepository repository, (EdgeService | ^() -> EdgeService?)? edge, ?untyped logger, ?one_user: OneUser) -> void
+    end
+
+    class OneUser
+      def initialize: () -> void
+
+      def check: (String? user_key) -> void
     end
 
     class ClientEvalFeatureContext < ClientContext

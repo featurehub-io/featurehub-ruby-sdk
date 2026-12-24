@@ -88,6 +88,44 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
     end
   end
 
+  # conformance: renamed-feature-store (repository.out_of_date_store)
+  describe "a shared store's copy at the version FeatureHub sent" do
+    before { repo.notify("features", [feature("1", "new", 2)], "streaming") }
+
+    it "does not undo a rename or a change of type" do
+      repo.notify("features", [feature("1", "old", 2), feature("3", "tofu", 1)], "redis-store")
+      expect([values, repo.value("tofu")]).to eq([[nil, "new 2"], "tofu 1"])
+      repo.notify("feature", feature("1", "old", 2), "redis-store")
+      expect(values).to eq([nil, "new 2"])
+      repo.notify("features", [feature("1", "new", 2, "true", type: "BOOLEAN")], "memcache-store")
+      expect(new.feature_type).to eq("STRING")
+    end
+
+    it "does not swap two keys back" do
+      repo.notify("features", [feature("1", "old", 2), feature("2", "new", 2)], "streaming")
+      repo.notify("features", [feature("1", "new", 2), feature("2", "old", 2)], "redis-store")
+      expect(repo.extract_feature_state.to_h { |f| [f["id"], f["key"]] }).to eq("1" => "old", "2" => "new")
+    end
+
+    it "does not give its key to another feature, whatever the order" do
+      others = [feature("1", "old", 2), feature("2", "new", 9), feature("4", "old", 1)]
+      others.permutation.each do |set|
+        repo.notify("features", set, "redis-store")
+        expect(new.string).to eq("new 2")
+        repo.notify("features", [feature("1", "new", 2)], "streaming")
+      end
+    end
+
+    it "is used if it is newer, or FeatureHub has not sent anything" do
+      repo.notify("features", [feature("1", "old", 3)], "redis-store")
+      expect(values).to eq(["old 3", nil])
+      other = described_class.new
+      other.notify("features", [feature("1", "new", 2)], "redis-store")
+      other.notify("features", [feature("1", "old", 2)], "redis-store")
+      expect([other.value("old"), other.value("new")]).to eq(["old 2", nil])
+    end
+  end
+
   it "compares by key a feature without an id" do
     repo.notify("features", [feature(nil, "old", 1), feature(nil, "new", 1)])
     repo.notify("feature", feature(nil, "new", 2))

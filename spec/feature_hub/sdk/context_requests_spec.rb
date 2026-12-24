@@ -67,6 +67,22 @@ RSpec.describe "the requests of a server-evaluated context" do
         expect([old.join(2), new.join(2)]).to eq([old, new])
       end
 
+      it "are asked again if the attributes changed and changed back, whatever the first is answered" do
+        edge_service = config.get_or_create_edge_service
+        builds = [Thread.new { context.country("isaan").build }]
+        wait_until { sent.size == 2 }
+        %w[bangkok isaan].each do |name|
+          builds << Thread.new { context.country(name).build }
+          wait_until { edge_service.current_context?("country=#{name}") }
+        end
+        answers["isaan"] << 403
+        wait_until { sent.size == 3 }
+        expect([config.connection_failed?, config.repository.ready?]).to eq([false, false])
+        answers["isaan"] << 200
+        expect(builds.map { |build| build.join(5) }).to eq(builds)
+        expect([sent.last, context.string("shop")]).to eq(["country=isaan"] * 2)
+      end
+
       it "do not make the repository ready for the old attributes, between the change and its request" do
         old = Thread.new { context.country("isaan").build }
         wait_until { sent.size == 2 }
@@ -163,6 +179,46 @@ RSpec.describe "the requests of a server-evaluated context" do
       receivers.last.mark_environment_stale
       receivers.last.notify("failed", nil)
       expect(Array.new(2) { events.pop }).to eq(%i[environment_stale connection_failed])
+    end
+
+    # conformance: new-context-single-update, repository.update_rule_new_context
+    it "replace everything with the first full set for the new attributes, and nothing before it does" do
+      raw = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener, process_updates: nil, process_update: nil,
+                                                                       delete_feature: nil, close: nil)
+      context.country("isaan").build
+      receivers.last.notify("features", [shop("isaan's", version: 9)])
+      repository.register_raw_update_listener(raw)
+      context.country("bangkok").build
+      receivers.last.notify("feature", shop("tofu", version: 10))
+      receivers.last.notify("delete_feature", shop("tofu", version: 10))
+      expect(repository.extract_feature_state.map { |held| held["value"] }).to eq(["isaan's"])
+      expect(repository).not_to be_ready
+      wait_until { repository.settled_revision }
+      expect(raw).to have_received(:process_update).once
+      expect(raw).to have_received(:delete_feature).once
+      receivers.last.notify("features", [shop("bangkok's", version: 2)])
+      expect(context.string("shop")).to eq("bangkok's")
+      receivers.last.notify("feature", shop("tofu", version: 3))
+      expect(context.string("shop")).to eq("tofu")
+    end
+
+    it "are the new attributes' if they are given to notify, which says nothing of whose they are" do
+      context.country("isaan").build
+      receivers.last.notify("features", [shop("isaan's")])
+      context.country("bangkok").build
+      repository.notify("features", [shop("bangkok's")])
+      expect(context.string("shop")).to eq("bangkok's")
+    end
+
+    # transport.context_of_features.changed_back
+    it "bring nothing if they were asked for before the attributes changed and changed back" do
+      %w[isaan bangkok isaan].each { |name| context.country(name).build }
+      expect(receivers.first).not_to be_current
+      receivers.first.notify("features", [shop("late")])
+      receivers.first.notify("failed", nil)
+      expect([context.string("shop"), config.connection_failed?]).to eq([nil, false])
+      receivers.last.notify("features", [shop("juad")])
+      expect(context.string("shop")).to eq("juad")
     end
 
     it "stay the old attributes' if what arrives for the new ones is not features" do

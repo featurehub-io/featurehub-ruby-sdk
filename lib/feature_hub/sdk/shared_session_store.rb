@@ -203,7 +203,7 @@ module FeatureHub
         # a process that has had no full set is waiting for these, so it cannot be left to the timer
         Concurrent::ScheduledTask.execute(@backoff_timeout / 1000.0) { check_for_updates } unless @full_set
       rescue StandardError => e
-        @logger&.error("[featurehubsdk] unable to read features from #{name}: #{e.message}")
+        @logger&.error("[featurehubsdk] unable to read features from #{name}: #{EdgeUrl.error_text(e)}")
       end
 
       # A refresh in read-only mode. With no other source of features, there is nothing newer that these could replace.
@@ -236,22 +236,27 @@ module FeatureHub
         refresh
       end
 
-      # If the store cannot be read, the next refresh tries again. The features are taken from the repository while no
-      # update can be written, or they could undo one.
+      # If the store cannot be read, the next refresh or update tries again. The features are taken from the repository
+      # while no update can be written, or they could undo one.
       def reconcile
-        @mutex.synchronize do
-          features = @repository.feature_hub_features
-          if features
-            @known_features = features
-            @unwritten = features
-            stored, = read_changes
-            @last_features = stored if stored
-            write_full_set(features)
-          end
-          @reconciling = false
+        @mutex.synchronize { reconcile_now }
+      end
+
+      def reconcile_now
+        features = @repository.feature_hub_features
+        if features
+          @known_features = features
+          @unwritten = features
         end
+        # raises if it still cannot be read
+        stored, = read_changes
+        @reconciling = false
+        return if features.nil?
+
+        @last_features = stored if stored
+        write_full_set(features)
       rescue StandardError => e
-        @logger&.error("[featurehubsdk] unable to read features from #{name}: #{e.message}")
+        @logger&.error("[featurehubsdk] unable to read features from #{name}: #{EdgeUrl.error_text(e)}")
       end
 
       def write_full_set(features)
@@ -309,7 +314,13 @@ module FeatureHub
       def follow(source)
         return if @read_only || FeatureHubRepository::STORE_SOURCES.include?(source)
 
-        @mutex.synchronize { yield if connected? }
+        @mutex.synchronize do
+          next unless connected?
+
+          # the store could not be read when it attached
+          reconcile_now if @reconciling
+          yield
+        end
       end
 
       # Merges the incoming features into the stored ones, without those whose ids the block returns, given the
@@ -339,7 +350,8 @@ module FeatureHub
         @unwritten = merge_features(@unwritten, incoming)
         @unremoved = merge_features(@unremoved, removed)
         attempts = error && permanent?(error) ? "" : " after #{@retry_update_count} attempts"
-        @logger&.error("[featurehubsdk] failed to update #{name}#{attempts}#{": #{error.message}" if error}")
+        reason = ": #{EdgeUrl.error_text(error)}" if error
+        @logger&.error("[featurehubsdk] failed to update #{name}#{attempts}#{reason}")
       end
 
       def attempt_write(incoming)
@@ -383,8 +395,12 @@ module FeatureHub
       def parse(json)
         return nil unless json.is_a?(String)
 
-        features = JSON.parse(json.dup.force_encoding(Encoding::UTF_8))
-        features if features.is_a?(Array) && features.all?(Hash)
+        stored = JSON.parse(json.dup.force_encoding(Encoding::UTF_8))
+        return nil unless stored.is_a?(Array)
+
+        # if it has entries, but no feature, it is damaged rather than empty
+        features = stored.select { |feature| FeatureHubRepository.feature?(feature) }
+        features unless features.empty? && !stored.empty?
       rescue JSON::ParserError
         nil
       end

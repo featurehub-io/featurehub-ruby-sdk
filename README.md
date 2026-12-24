@@ -202,7 +202,9 @@ end
 
 > **With a server-evaluated key, use one user, one config and one context: never, ever more.** A server that handles many users, as most web applications do, needs a client-evaluated key.
 
-That user's attributes may change: set them and call `build` again, which waits for the new features, for up to `FEATUREHUB_POLLING_REQ_TIMEOUT` (12 seconds by default). Features that arrive later are still used. If the attributes change again while `build` is waiting, it waits for the newest ones' features. Until they arrive, or if the request fails, features read through the context are not set (`set?` is false, and values are `nil`) and `config.repository.ready?` is false. If another user signs in, close the config and create a new one.
+That user's attributes may change: set them and call `build` again, which waits for the new features, for up to `FEATUREHUB_POLLING_REQ_TIMEOUT` (12 seconds by default). Features that arrive later are still used. If the attributes change again while `build` is waiting, it waits for the newest ones' features. Until they arrive, or if the request fails, features read through the context are not set (`set?` is false, and values are `nil`) and `config.repository.ready?` is false.
+
+The first context you build says who the user is. Building one with another user key raises an `ArgumentError`, and the context goes back to what it was. **Having no user key counts as another user**, so give the user key the first time you call `build`. If someone signs in, signs out, or another user takes over, close the config and create a new one.
 
 #### Well-known context attributes
 

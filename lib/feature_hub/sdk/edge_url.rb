@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require "json"
+require "uri"
+
 module FeatureHub
   module Sdk
     # The URLs of FeatureHub Edge, exactly as featurehub-protocol.yaml featurehub_edge.request_url specifies them, so
@@ -38,6 +41,44 @@ module FeatureHub
         # it may be given with /features, once, but the server itself can be called features
         base = base.sub(%r{(?<=[^/:])/+features/\z}, "/")
         [base, join(*encode_invalid(query.to_s).split("&").reject { |part| own_parameter?(part) })]
+      end
+
+      # An error's message without what must not be logged: of a URL only the server is left, as the rest can have a
+      # password, an API key, or an application's token
+      def error_text(error, api_keys = [])
+        # these quote what they were given, and can cut a secret short
+        return "the URL is not valid" if error.is_a?(URI::Error)
+        return "FeatureHub's answer is not JSON" if error.is_a?(JSON::ParserError)
+
+        text = ContextHeader.utf8(error.message.to_s).scrub
+        text = text.gsub(%r{([a-z][a-z0-9+.-]*://)(?:[^\s/]*@)?([^\s/?#"'<>]*)[^\s"'<>]*}i, '\1\2')
+                   .gsub(/\?[^\s"'<>]*=[^\s"'<>]*/, "")
+                   # an address without a scheme
+                   .gsub(/[^\s"'<>]*:[^\s"'<>]*@/, "")
+        api_keys.flat_map { |key| [key, ContextHeader.encode_uri_component(key), key.gsub("/", "%2F")] }
+                .uniq.reduce(text) { |result, key| result.gsub(key, "(API key)") }
+      end
+
+      # Parses what FeatureHub sent. JSON's own error quotes some of it, and a server's error page can repeat the URL.
+      def parse_json(text)
+        JSON.parse(text)
+      rescue JSON::ParserError
+        raise JSON::ParserError, "FeatureHub's answer is not JSON", cause: nil
+      end
+
+      # Runs the block, which connects to a URL. Ruby's error quotes a URL that is not valid, password and all.
+      def checked
+        yield
+      rescue URI::Error
+        raise URI::InvalidURIError, "the FeatureHub Edge URL is not valid", cause: nil
+      end
+
+      # The server alone, to log
+      def server(url)
+        uri = URI.parse(url)
+        "#{uri.scheme}://#{uri.host}:#{uri.port}"
+      rescue URI::Error
+        "a URL that is not valid"
       end
 
       # Puts the parts of a query together, or returns nil if there are none

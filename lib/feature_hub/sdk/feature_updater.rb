@@ -31,7 +31,8 @@ module FeatureHub
         end
 
         host, @query = EdgeUrl.split(edge_url.strip)
-        @url = "#{host}features/#{api_key.strip}"
+        @api_key = api_key.strip
+        @url = "#{host}features/#{@api_key}"
         @headers = ExtraHeaders.clean(headers).reject { |name, _| name.casecmp?("content-type") }
                                               .merge("content-type" => "application/json")
         @logger = logger
@@ -76,7 +77,7 @@ module FeatureHub
         @logger&.debug("[featurehubsdk] update of #{key} was #{outcome} (#{response.status})")
         Result.new(outcome, response.status, outcome == :unavailable ? retry_after(response) : nil)
       rescue StandardError => e
-        @logger&.error("[featurehubsdk] unable to update #{key}: #{e.message}")
+        @logger&.error("[featurehubsdk] unable to update #{key}: #{EdgeUrl.error_text(e, [@api_key])}")
         Result.new(:failed, nil, nil)
       end
 

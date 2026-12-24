@@ -5,6 +5,7 @@ require "json"
 require "logger"
 require "redis"
 require_relative "../../support/fake_redis_client"
+require_relative "../../support/damaged_store_examples"
 require_relative "../../support/read_only_store_examples"
 
 # Runs against an in-memory client. To run against a real Redis, whose database is flushed before each example:
@@ -48,7 +49,7 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
 
   # As the protocol defines it: in id order
   def sha_of(features)
-    Digest::SHA256.hexdigest(features.sort_by { |f| f["id"] }.map { |f| "#{f["id"]}:#{f["version"]}" }.join("|"))
+    Digest::SHA256.hexdigest(features.sort_by { |f| f["id"].to_s }.map { |f| "#{f["id"]}:#{f["version"]}" }.join("|"))
   end
 
   def seed(features, prefix = "featurehub")
@@ -190,6 +191,28 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
       store
       store.process_updates([ling], "streaming")
       expect(stored).to eq([ling])
+    end
+  end
+
+  it_behaves_like "a store that can be damaged, or out of reach" do
+    let(:store_text) do
+      lambda do |text|
+        client.set(features_key, text)
+        features = JSON.parse(text).map { |f| f.is_a?(Hash) ? f : {} }
+        client.set(sha_key, sha_of(features))
+      end
+    end
+
+    def break_reads
+      broken = true
+      %i[get mget].each do |command|
+        allow(client).to receive(command).and_wrap_original do |original, *args|
+          raise Redis::CannotConnectError, "kohn kaen is offline" if broken
+
+          original.call(*args)
+        end
+      end
+      -> { broken = false }
     end
   end
 

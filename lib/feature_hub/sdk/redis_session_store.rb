@@ -53,6 +53,9 @@ module FeatureHub
 
       def open_client(connection, options)
         Redis.new(url: connection, db: options.db)
+      rescue URI::Error, ArgumentError => e
+        # it quotes the URL, which can have a password
+        raise e.class, "[featurehubsdk] unable to connect to Redis: #{EdgeUrl.error_text(e)}", cause: nil
       end
 
       def sha_key

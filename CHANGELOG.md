@@ -38,6 +38,12 @@ header.
 - very small and very large numbers in the header are written as JavaScript writes them, and so is a `BigDecimal`: 12345.67,
 not 0.1234567e5.
 
+- a server-evaluated key is for one user, and this is now enforced: building a context with another user key raises an
+`ArgumentError`, and the context goes back to what it was. Having no user key counts as another user, so give the user key
+the first time you call `build`. For another user, close the config and create a new one.
+- fix: after the user's attributes changed, a feature could keep its old value if the new one had a lower version, and
+single updates were mixed with the old features.
+- fix: if the user's attributes changed and changed back, a late answer to the first request could be used.
 - fix: building a context that has the same attributes as the one before left the repository not ready. It now waits for
 the features if they are being fetched, and asks again if they could not be.
 - fix: `build` waits for no longer than `FEATUREHUB_POLLING_REQ_TIMEOUT` in all, and stops waiting when the config is
@@ -71,6 +77,10 @@ refresh now does, and cannot undo an update from FeatureHub that arrives at the 
 features arrive before a store is created or has read what is stored, they are written over the stored ones.
 - fix: if the Redis and Memcache stores could not remove a deleted feature, their next refresh could bring it back. It
 now stays deleted, and the next write removes it.
+- fix: a damaged set of stored features, such as `[{}]`, removed every feature. It is now ignored until it is repaired, or
+FeatureHub's features are written over it. If only some entries are damaged, the others are used.
+- fix: if Redis or Memcache could not be reached at the start, features that had been removed from FeatureHub stayed there.
+- fix: a stored copy of a feature could undo a change of its key or type.
 - fix: a process whose first update was a single feature could wait for `refresh_timeout` to load the stored features.
 
 Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0):
@@ -101,6 +111,8 @@ out as if there were no attribute.
 
 Connecting to FeatureHub:
 
+- fix: API keys, an Edge URL's query string, user and password, and a Redis or Memcache address's password could be in logs
+and in errors. They no longer are.
 - fix: polling with several API keys only sent the last one, so the other environments' features were missing.
 - an Edge URL can end in `/features`, which is not repeated, and a `#fragment` in it is ignored. `apiKey`, `contextSha`,
 `sdk_version` and `xfeaturehub` in its query string are not sent, as they are the SDK's own.

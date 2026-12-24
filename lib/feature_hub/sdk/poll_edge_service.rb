@@ -25,6 +25,8 @@ module FeatureHub
         @polled_once = false
         @cancel = false
         @context = nil
+        # counts the changes of context: after a change and a change back, the first and the last are not the same
+        @change = 0
         @etag = nil
         @stopped = false
         @sha_context = nil
@@ -100,7 +102,7 @@ module FeatureHub
         Thread.new do
           yield closed
         rescue StandardError => e
-          @logger&.error("featurehub: unable to fetch the features of a context: #{e.message}")
+          @logger&.error("featurehub: unable to fetch the features of a context: #{error_text(e)}")
         ensure
           finished.set
         end
@@ -142,6 +144,7 @@ module FeatureHub
           @context_loaded = false
           @last_request = nil
           @context = new_header
+          @change += 1
           @sha_context = ContextHeader.context_sha(@context)
           true
         end
@@ -165,7 +168,7 @@ module FeatureHub
         @task_lock.synchronize do
           return false if @cancel || @task || @stopped
 
-          @logger&.debug("starting polling for #{determine_request_url}")
+          @logger&.debug("starting polling #{EdgeUrl.server(@edge_url)}")
           @task = Concurrent::TimerTask.new(execution_interval: @interval, run_now: false) do
             get_updates unless @cancel
           end
@@ -192,9 +195,9 @@ module FeatureHub
 
       # Stops polling for good because of the answer to this context's request. Returns false, having changed nothing,
       # if the context has changed since: the new one's request is still made, and finds out for itself.
-      def stop_for(context)
+      def stop_for(change)
         @context_lock.synchronize do
-          return false if context != @context
+          return false if change != @change
 
           @task_lock.synchronize { @stopped = true }
           yield if block_given?
@@ -214,7 +217,7 @@ module FeatureHub
 
       # rubocop:disable Naming/AccessorMethodName
       def get_updates
-        context, etag, url = @context_lock.synchronize { [@context, @etag, determine_request_url] }
+        context, change, etag, url = @context_lock.synchronize { [@context, @change, @etag, determine_request_url] }
         already_closed = @cancel
         headers = {
           accept: "application/json",
@@ -225,7 +228,7 @@ module FeatureHub
         headers["x-featurehub"] = context unless context.nil? || context.empty?
         headers["if-none-match"] = etag unless etag.nil?
 
-        @logger&.debug("polling for #{url}")
+        @logger&.debug("polling #{EdgeUrl.server(@edge_url)}")
         begin
           resp = @conn.get url, {}, headers
           # there may be another connection by now, whose features these would replace
@@ -233,12 +236,12 @@ module FeatureHub
 
           case resp.status
           when 200
-            success(resp, context)
+            success(resp, context, change)
           when 236
-            success(resp, context)
-            notify_stale if stop_for(context) && !@cancel
+            success(resp, context, change)
+            notify_stale if stop_for(change) && !@cancel
           when 400..499 # the key is not accepted, and asking again will not change that
-            rejected(resp.status, context)
+            rejected(resp.status, change)
           when 503 # dacha busy
             @logger&.debug("featurehub: dacha is busy, trying again")
           else
@@ -247,33 +250,33 @@ module FeatureHub
         rescue StandardError => e
           # we can get timeout errors for transient network failures, this should not prevent the
           # next poll from happening however
-          @logger&.error("featurehub: failed to connect or similar error #{e&.message}")
+          @logger&.error("featurehub: failed to connect or similar error #{error_text(e)}")
         ensure
-          @context_lock.synchronize { @last_request = Object.new if context == @context }
+          @context_lock.synchronize { @last_request = Object.new if change == @change }
         end
       end
 
       # rubocop:enable Naming/AccessorMethodName
 
-      def rejected(status, context)
+      def rejected(status, change)
         closed = @cancel
         # before telling listeners, who may ask for features
-        return unless stop_for(context) { @cancel = true }
+        return unless stop_for(change) { @cancel = true }
 
         @logger&.error("featurehub: API key rejected with status #{status}, stopping polling")
         # if closed, it is no longer the repository's connection
         notify_failed("failed", "polling") unless closed
       end
 
-      def success(resp, context)
-        features = features_of(JSON.parse(resp.body))
+      def success(resp, context, change)
+        features = features_of(EdgeUrl.parse_json(resp.body))
         @context_lock.synchronize do
           # the context changed while waiting, so another request is on its way for the new one
-          return if context != @context
+          return if change != @change
 
           used = notify_features("features", features, "polling", context)
           # an application's own repository could have changed it
-          return if !used || context != @context
+          return if !used || change != @change
 
           @context_loaded = true
           # only once the features are in use, or the server would keep replying that nothing has changed
@@ -305,14 +308,18 @@ module FeatureHub
         api_keys = @api_keys.map { |key| "apiKey=#{ContextHeader.encode_uri_component(key)}" }.join("&")
         @url = "features?#{EdgeUrl.join(edge_query, api_keys)}"
         @timeout = ConnectionSettings.new(@logger).poll_timeout
-        @conn = Faraday.new(url: host) do |f|
+        @conn = EdgeUrl.checked { connect(host) }
+        ExtraHeaders.remove_defaults(@conn)
+      end
+
+      def connect(host)
+        Faraday.new(url: host) do |f|
           f.options.params_encoder = EdgeUrl::AsWritten
           # support whatever compression is available from server
           f.request :gzip
           f.adapter :net_http
           f.options.timeout = @timeout
         end
-        ExtraHeaders.remove_defaults(@conn)
       end
     end
   end

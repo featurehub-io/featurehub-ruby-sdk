@@ -74,17 +74,19 @@ module FeatureHub
       end
 
       def start_streaming
-        @logger&.debug("streaming from #{@url}")
+        @logger&.debug("streaming from #{EdgeUrl.server(@url)}")
         settings = ConnectionSettings.new(@logger)
         options = settings.sse_options
         options[:headers] = @extra_headers unless @extra_headers.empty?
         backoff = settings.sse_backoff
         closed = @client_closed = Concurrent::Event.new
-        @sse_client = SSE::Client.new(@url, **options) do |client|
-          end_when_closed(client, closed)
-          use_backoff(client, backoff)
-          client.on_event { |event| process_event(event) }
-          client.on_error { |error| process_error(error) }
+        @sse_client = EdgeUrl.checked do
+          SSE::Client.new(@url, **options) do |client|
+            end_when_closed(client, closed)
+            use_backoff(client, backoff)
+            client.on_event { |event| process_event(event) }
+            client.on_error { |error| process_error(error) }
+          end
         end
 
         # it can be told to stop before new() returns it
@@ -121,13 +123,13 @@ module FeatureHub
 
         case event.type.to_sym
         when :features
-          notify_features(event.type, JSON.parse(event.data), "streaming", nil)
+          notify_features(event.type, EdgeUrl.parse_json(event.data), "streaming", nil)
         when :feature, :delete_feature
-          @repository.notify(event.type, JSON.parse(event.data), "streaming")
+          @repository.notify(event.type, EdgeUrl.parse_json(event.data), "streaming")
         when :failure
           fail_permanently("FeatureHub reported a failure")
         when :config
-          process_config(JSON.parse(event.data))
+          process_config(EdgeUrl.parse_json(event.data))
         end
       end
 

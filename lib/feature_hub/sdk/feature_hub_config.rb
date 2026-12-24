@@ -54,13 +54,41 @@ module FeatureHub
 
         @repository.connection_ended(@connection, :environment_stale)
       end
-      private :notify_features, :notify_failed, :notify_stale
+
+      # An error's message, to log
+      def error_text(error)
+        EdgeUrl.error_text(error, @api_keys)
+      end
+      private :notify_features, :notify_failed, :notify_stale, :error_text
 
       # An application's own edge service need not be one of these. If it fails, the features held are used.
       def self.refresh(edge, logger = nil)
         edge.refresh_if_stale if edge.respond_to?(:refresh_if_stale)
       rescue StandardError => e
-        logger&.error("[featurehubsdk] unable to refresh the features: #{e.message}")
+        logger&.error("[featurehubsdk] unable to refresh the features: #{EdgeUrl.error_text(e)}")
+      end
+    end
+
+    # Who a server-evaluated key is for: the user of the first context that is built, or nobody if it has no user key
+    class OneUser
+      def initialize
+        @lock = Mutex.new
+        @known = false
+        @user_key = nil
+      end
+
+      # Raises an ArgumentError if it is for someone else
+      def check(user_key)
+        @lock.synchronize do
+          unless @known
+            @known = true
+            @user_key = user_key
+          end
+          return if @user_key == user_key
+        end
+        raise ArgumentError, "a server-evaluated API key is for one user, and this context is for another (having no " \
+                             "user key is another too): close this config and create a new one for each user, or use " \
+                             "a client-evaluated key"
       end
     end
 
@@ -112,6 +140,7 @@ module FeatureHub
         @extra_headers = {}
         @read_only = false
         @read_only_store = nil
+        @one_user = OneUser.new
 
         resolved_url = resolve_edge_url(edge_url)
         resolved_keys = resolve_api_keys(api_keys)
@@ -249,7 +278,7 @@ module FeatureHub
         if @client_evaluated
           ClientEvalFeatureContext.new(@repository, edge_service, @logger)
         else
-          ServerEvalFeatureContext.new(@repository, edge_service, @logger)
+          ServerEvalFeatureContext.new(@repository, edge_service, @logger, one_user: @one_user)
         end
       end
 

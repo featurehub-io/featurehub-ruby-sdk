@@ -215,8 +215,13 @@ module FeatureHub
 
     # context used when evaluating server side
     class ServerEvalFeatureContext < ClientContext
-      def initialize(repo, edge, logger = nil)
+      # one_user is shared by all the contexts of a config
+      def initialize(repo, edge, logger = nil, one_user: OneUser.new)
         super(repo)
+
+        @one_user = one_user
+        # the attributes as last built
+        @built = [{}, Set.new]
 
         @edge = edge
         @logger = logger
@@ -225,9 +230,13 @@ module FeatureHub
         @told = nil
       end
 
+      # Raises an ArgumentError, and puts the attributes back as they were, if they are another user's
       def build
         edge = connection
         new_header = ContextHeader.x_featurehub_header(@attributes)
+        # a connection that cannot be given a context says nothing about whose it is
+        edge.check_context(new_header) if edge.respond_to?(:check_context)
+        check_user
 
         if edge.nil?
           # it is closed, so the features held are not this context's unless it is the last one's
@@ -255,6 +264,15 @@ module FeatureHub
 
       private
 
+      def check_user
+        user_key = get_attr(ContextKeys::USERKEY).map { |value| ContextHeader.wire_value(value) }.join(",")
+        @one_user.check(user_key.empty? ? nil : user_key)
+        @built = [@attributes.dup, @lists.dup]
+      rescue ArgumentError
+        @attributes, @lists = @built.map(&:dup)
+        raise
+      end
+
       # What identifies the features held, if they are for the attributes as last built
       def held_features
         header = @old_header.to_s
@@ -271,9 +289,6 @@ module FeatureHub
         knows_context = edge.respond_to?(:current_context?)
         current = knows_context && edge.current_context?(new_header)
         return if !knows_context && new_header == @old_header && edge.equal?(@told)
-
-        # raises if the context cannot be used, before anything has changed
-        edge.check_context(new_header) if edge.respond_to?(:check_context)
 
         @old_header = new_header
         @told = edge

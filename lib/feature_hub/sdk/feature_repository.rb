@@ -16,6 +16,11 @@ module FeatureHub
       # changes with each new connection
       attr_reader :connection
 
+      # Edge always sends a version and a type, and a feature is of no use without them
+      def self.feature?(feature)
+        feature.is_a?(Hash) && %w[key version type].none? { |field| feature[field].nil? }
+      end
+
       def initialize(apply_features = nil, logger = nil)
         super()
         @strategy_matcher = apply_features || FeatureHub::Sdk::Impl::ApplyFeature.new
@@ -34,6 +39,13 @@ module FeatureHub
         @connection = 0
         # the header of the context that was built last; empty if there has been none on this connection
         @current_context = ""
+        # counts the changes of context, as one can change and change back
+        @change = 0
+        # whether the features held are from before a change of context, and the new one's have still to arrive
+        @awaiting = false
+        # whether there has been a full set, and whether FeatureHub has sent one since the context last changed
+        @full_set = false
+        @feature_hub_current = false
         @logger = logger
         @connection_listeners = []
         @connection_events = []
@@ -44,7 +56,14 @@ module FeatureHub
       end
 
       def notify(status, data, source = "unknown")
-        @update_lock.synchronize { apply_update(status, data, source) }
+        @update_lock.synchronize do
+          # it does not say whose the features are, so they are the current context's
+          if full_set?(status, data) && @awaiting && ![nil, :changing].include?(@loaded_for)
+            load_for(@current_context) { apply_update(status, data, source) }
+          else
+            apply_update(status, data, source)
+          end
+        end
         connection_event(:connection_failed) if %w[failed failure].include?(status.to_s)
       end
 
@@ -56,13 +75,13 @@ module FeatureHub
       end
 
       # Used by ContextReceiver. Deciding whether the context is the current one and applying the update are one step.
-      def notify_for(header, status, data, source)
+      def notify_for(header, status, data, source, change: @change)
         listeners = nil
         @update_lock.synchronize do
-          return false unless current_context?(header)
+          return false unless current_context?(header) && change == @change
 
           # anything else is ignored, and leaves the features held as those of whichever context they were
-          if status.to_s == "features" && data.is_a?(Array)
+          if full_set?(status, data)
             load_for(header.to_s) { apply_update(status, data, source) }
           else
             apply_update(status, data, source)
@@ -74,9 +93,9 @@ module FeatureHub
       end
 
       # Used by ContextReceiver
-      def mark_environment_stale_for(header)
+      def mark_environment_stale_for(header, change: @change)
         listeners = @update_lock.synchronize do
-          return false unless current_context?(header)
+          return false unless current_context?(header) && change == @change
 
           record_event(:environment_stale)
         end
@@ -85,7 +104,19 @@ module FeatureHub
       end
 
       def context_changed(header)
-        @update_lock.synchronize { @current_context = header.to_s }
+        @update_lock.synchronize do
+          next if current_context?(header)
+
+          @current_context = header.to_s
+          @change += 1
+          @awaiting = @full_set
+          @feature_hub_current = false
+        end
+      end
+
+      # Which change of context this header came with, if it is the current one's; otherwise nil
+      def change_of(header)
+        @update_lock.synchronize { @change if current_context?(header) }
       end
 
       def current_context?(header)
@@ -138,6 +169,7 @@ module FeatureHub
       def new_connection
         @update_lock.synchronize do
           @connection += 1
+          @change += 1
           @connection_events = []
           @current_context = ""
         end
@@ -285,7 +317,11 @@ module FeatureHub
           end
 
           data = data.select { |feature| valid_feature?(feature, source) }
-          update_features(data, only_source, !STORE_SOURCES.include?(source))
+          # those held are from before a change of context, so nothing about them matters
+          update_features(data, only_source || @awaiting, !STORE_SOURCES.include?(source))
+          @awaiting = false
+          @full_set = true
+          @feature_hub_current ||= !STORE_SOURCES.include?(source)
           # another process's features, from a shared store, came from FeatureHub too, but a file's did not
           @feature_hub_set ||= !STORE_SOURCES.include?(source)
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
@@ -295,18 +331,25 @@ module FeatureHub
         when :feature
           return unless valid_feature?(data, source)
 
-          update_feature(data)
-          @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
-          @ready = true
+          # it cannot be mixed with features from before a change of context
+          unless @awaiting
+            update_feature(data) unless STORE_SOURCES.include?(source) && out_of_date?(data, held_by_id)
+            @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
+            @ready = true
+          end
           notify_raw_listeners_async { |l| l.process_update(data, source) }
           @logger&.debug("[featurehubsdk] single feature update from #{source} are #{data}")
         when :delete_feature
           return unless data && (data["key"] || data["id"])
 
-          delete_feature(data)
+          delete_feature(data) unless @awaiting
           notify_raw_listeners_async { |l| l.delete_feature(data, source) }
           @logger&.debug("[featurehubsdk] delete from #{source} are #{data}")
         end
+      end
+
+      def full_set?(status, data)
+        status.to_s == "features" && data.is_a?(Array)
       end
 
       # A file's features would remove FeatureHub's, which it need not send again
@@ -332,9 +375,8 @@ module FeatureHub
         fs
       end
 
-      # Edge always sends a version and a type, and a feature is of no use without them
       def valid_feature?(feature, source)
-        return true if feature.is_a?(Hash) && %w[key version type].none? { |field| feature[field].nil? }
+        return true if self.class.feature?(feature)
 
         @logger&.warn("[featurehubsdk] skipped a feature from #{source} without a key, version or type: #{feature}")
         false
@@ -344,6 +386,12 @@ module FeatureHub
       # is the only source.
       def update_features(data, only_source, from_feature_hub)
         held = held_by_id
+        # a store's copy from before a rename or a change of type says only that the feature is still there
+        kept = only_source || from_feature_hub ? [] : data.select { |feature| out_of_date?(feature, held) }
+        kept_keys = kept.map { |feature| held[feature["id"]]["key"] }
+        moved_keys = kept_keys.zip(kept).filter_map { |key, feature| key if key != feature["key"] }
+        data = (data - kept).reject { |feature| moved_keys.include?(feature["key"]) }
+
         features = one_for_each_key(data, from_feature_hub)
         accepted = only_source || from_feature_hub ? features : accepted_from_store(features, held)
         accepted.each do |feature|
@@ -352,12 +400,20 @@ module FeatureHub
           end
         end
 
-        keys = data.to_set { |feature| feature["key"].to_sym }
+        keys = (kept_keys + data.map { |feature| feature["key"] }).to_set(&:to_sym)
         # a feature stays where it is if the store has it with a key from before it was renamed
         (features - accepted).each { |feature| keys << held[feature["id"]]["key"].to_sym if held.key?(feature["id"]) }
         @features.to_a.each do |key, holder|
           holder.update_feature_state(nil) if holder.exists? && !keys.include?(key)
         end
+      end
+
+      # Whether a store's feature is a copy from before FeatureHub renamed it or changed its type, neither of which
+      # gives it a new version
+      def out_of_date?(feature, held)
+        other = held[feature["id"]]
+        @feature_hub_current && !other.nil? && other["version"] == feature["version"] &&
+          %w[key type].any? { |field| other[field] != feature[field] }
       end
 
       # A shared store's features, without those that would undo a rename, or replace a newer feature that has the key
