@@ -2,11 +2,11 @@
 
 module FeatureHub
   module Sdk
-    # The URLs of FeatureHub Edge, exactly as featurehub-protocol.yaml featurehub_edge.query_parameters specifies them,
-    # as a CDN in front of it keeps a copy for each different URL.
+    # The URLs of FeatureHub Edge, exactly as featurehub-protocol.yaml featurehub_edge.request_url specifies them, so
+    # that every SDK sends the same ones: a CDN in front of it keeps a copy for each different URL.
     module EdgeUrl
       # The SDK's own, which are not taken from the Edge URL as well
-      OWN_PARAMETERS = %w[apiKey contextSha].freeze
+      OWN_PARAMETERS = %w[apiKey contextSha sdk_version xfeaturehub].freeze
 
       # Gives Faraday a query as it was written. Its own encoders sort the parameters, and one of them keeps only the
       # last of several API keys.
@@ -24,23 +24,38 @@ module FeatureHub
 
       module_function
 
-      # The Edge URL with a path that ends in one slash, before any query it has
+      # The Edge URL as it was given, but for any fragment, with a path that ends in one slash
       def normalise(url)
-        host, query = split(url)
-        [host.sub(%r{/*\z}, "/"), query].compact.join("?")
+        host, query = url[/\A[^#]*/].split("?", 2)
+        text = "#{host.to_s.sub(%r{/*\z}, "")}/"
+        query.to_s.empty? ? text : "#{text}?#{query}"
       end
 
-      # The URL without its query, and the query or nil
+      # What requests' URLs are made from: the Edge URL up to where /features goes, ending in one slash, and the query
+      # to send with them, or nil
       def split(url)
-        host, query = url.split("?", 2)
-        [host.to_s, (query unless query.to_s.empty?)]
+        base, query = normalise(url).split("?", 2)
+        # it may be given with /features, once, but the server itself can be called features
+        base = base.sub(%r{(?<=[^/:])/+features/\z}, "/")
+        [base, join(*encode_invalid(query.to_s).split("&").reject { |part| own_parameter?(part) })]
       end
 
-      # Adds the Edge URL's own query, if it has one, to the front of a request's
-      def query(edge_query, own = nil)
-        kept = edge_query.to_s.split("&").reject { |parameter| OWN_PARAMETERS.include?(parameter.split("=", 2).first) }
-        text = [*kept, own].compact.join("&")
+      # Puts the parts of a query together, or returns nil if there are none
+      def join(*parts)
+        text = parts.compact.reject(&:empty?).join("&")
         text unless text.empty?
+      end
+
+      # Leaves only what a query can have, and escapes, as they are
+      def encode_invalid(query)
+        ContextHeader.utf8(query).b.delete("\t\r\n").gsub(%r{[^A-Za-z0-9\-._~!$()*+,;=:@/?&%]|%(?!\h\h)}n) do |char|
+          format("%%%02X", char.ord)
+        end.force_encoding(Encoding::UTF_8)
+      end
+
+      def own_parameter?(part)
+        name = part.split("=", 2).first.to_s.tr("+", " ").b
+        OWN_PARAMETERS.include?(name.gsub(/%\h\h/) { |escape| escape.delete_prefix("%").hex.chr })
       end
     end
   end

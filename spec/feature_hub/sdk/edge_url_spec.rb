@@ -54,10 +54,24 @@ RSpec.describe "the URL of a request to FeatureHub" do
     end
   end
 
-  it "has each of the SDK's own parameters once, whatever the Edge URL has" do
-    expect(requested("?contextSha=juad&tenant=omuco&apiKey=juad").first(2))
-      .to eq(["/features/omuco/isaan/ling*orm?tenant=omuco",
-              "/features?tenant=omuco&apiKey=omuco%2Fisaan%2Fling*orm&contextSha=0"])
+  # conformance: request-urls.escapes
+  it "has the query of the Edge URL byte for byte, whatever its escapes" do
+    query = "t=%7e%7E%41%2d%e0+x%20&flag&t=2"
+    expect(requested("/edge/?#{query}"))
+      .to eq(["/edge/features/omuco/isaan/ling*orm?#{query}",
+              "/edge/features?#{query}&apiKey=omuco%2Fisaan%2Fling*orm&contextSha=0",
+              "/edge/features/omuco/isaan/ling*orm/shop?#{query}"])
+  end
+
+  # conformance: request-urls, but for what the SDK does not send yet
+  ["/edge/", "/edge"].each do |path|
+    it "has none of the SDK's own parameters from an Edge URL whose path is #{path}" do
+      query = "contextSha=juad&tenant=a%20b&z=1&apiKey=juad&a=2&sdk_version=1&xfeaturehub=juad"
+      expect(requested("#{path}?#{query}"))
+        .to eq(["/edge/features/omuco/isaan/ling*orm?tenant=a%20b&z=1&a=2",
+                "/edge/features?tenant=a%20b&z=1&a=2&apiKey=omuco%2Fisaan%2Fling*orm&contextSha=0",
+                "/edge/features/omuco/isaan/ling*orm/shop?tenant=a%20b&z=1&a=2"])
+    end
   end
 
   %i[use_polling_edge_service use_passive_polling_edge_service].each do |use|

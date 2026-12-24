@@ -93,8 +93,10 @@ line, and patterns such as `^[\w-.]+$`, which never matched, now do. Ruby's own 
 Connecting to FeatureHub:
 
 - fix: polling with several API keys only sent the last one, so the other environments' features were missing.
+- an Edge URL can end in `/features`, which is not repeated, and a `#fragment` in it is ignored. `apiKey`, `contextSha`,
+`sdk_version` and `xfeaturehub` in its query string are not sent, as they are the SDK's own.
 - fix: an Edge URL can have a query string, such as `https://edge.example.com/?tenant=acme`. It was put in the wrong
-place in the URL, or changed.
+place in the URL, or changed. It is now sent as it is, but for characters that a URL cannot have, which are encoded.
 - fix: polling sends the `*` of a client-evaluated key as it is, as the JavaScript SDK does, and no longer as `%2A`, so
 that a CDN keeps one copy for both.
 - fix: features removed from FeatureHub stayed in the repository until the process restarted. A full set of features now

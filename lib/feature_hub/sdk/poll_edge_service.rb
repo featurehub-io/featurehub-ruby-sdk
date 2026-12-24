@@ -286,7 +286,7 @@ module FeatureHub
       def generate_url
         host, edge_query = EdgeUrl.split(@edge_url)
         api_keys = @api_keys.map { |key| "apiKey=#{ContextHeader.encode_uri_component(key)}" }.join("&")
-        @url = "features?#{EdgeUrl.query(edge_query, api_keys)}"
+        @url = "features?#{EdgeUrl.join(edge_query, api_keys)}"
         @timeout = ConnectionSettings.new(@logger).poll_timeout
         @conn = Faraday.new(url: host) do |f|
           f.options.params_encoder = EdgeUrl::AsWritten

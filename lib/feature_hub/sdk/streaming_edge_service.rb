@@ -15,7 +15,7 @@ module FeatureHub
         super(repository, api_keys, edge_url, logger)
 
         host, edge_query = EdgeUrl.split(edge_url)
-        @url = ["#{host}features/#{api_keys[0]}", EdgeUrl.query(edge_query)].compact.join("?")
+        @url = ["#{host}features/#{api_keys[0]}", edge_query].compact.join("?")
         @sse_client = nil
         @stopped = false
         @closed = false
