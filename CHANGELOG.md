@@ -15,6 +15,8 @@ and the `FEATUREHUB_SSE_` variables set timeouts and retries, as in the other SD
 `FEATUREHUB_POLLING_INTERVAL` and `FEATUREHUB_POLL_HTTP_TIMEOUT` still work, but are deprecated.
 - `use_streaming_edge_service` streams, whatever the environment variables say.
 - `extra_headers=` sends headers of your own with every request to FeatureHub.
+- `repository.receiver_for(header)`, for an edge service of your own that sends a server-evaluated context: it ignores what
+arrives for the user's old attributes once they have changed. See "Your own edge service" in the README.
 - `connection_failed?`, `environment_stale?` and `add_connection_listener` say when there will be no more updates.
 - `feature_updater`, and `FeatureUpdater`, change a feature's value or lock in FeatureHub, for tests and tools.
 
@@ -86,7 +88,8 @@ rather than a string, raised an error. It now does not match, "not equals" and "
 - numbers support only "equals", "not equals" and the greater and less comparisons; other conditions never match.
 - IP address rules support only IPv4: an IPv6 address or block never matches, "not equals" and "excludes" included.
 - regular expressions are read as JavaScript reads them, as in Edge. `^` and `$` are the ends of the whole value, not of a
-line, and patterns such as `^[\w-.]+$`, which never matched, now do. Ruby's own syntax, such as `(?i)`, never matches.
+line, and patterns such as `^[\w-.]+$` or `^\k<a>$`, which never matched, now do. Ruby's own syntax, such as `(?i)`,
+never matches.
 - a date or time that is not real, such as `24:00:00`, never matches.
 - the `sem_version` gem is no longer a dependency.
 
@@ -105,7 +108,14 @@ given them in one call.
 - fix: a feature that was deleted and made again with the same key kept its old value until its version passed the old
 one's, if both happened between two updates.
 - fix: a change of only a feature's lock was ignored if its version was the same.
+- fix: a change of only a feature's rollout strategies was ignored if its version was the same.
 - fix: a late delete of a feature removed another that had been made again with the same key.
+- fix: a single update that renamed a feature left it with its old key as well, and a delete with the old key did not remove
+it from the new one.
+- fix: with a server-evaluated key, polling stopped for good if the user's attributes changed while a request
+was being made, and that request was rejected, or said that the environment is stale. The new attributes' request is now
+made, and decides.
+- fix: `x-featurehub`, `If-None-Match` and `Last-Event-ID` set in `Faraday.default_connection_options` were sent.
 - fix: a raw update listener that raised an error kept the update from those registered after it.
 - fix: polling could keep the features of the previous context, or keep a response it could not read, as it sent their
 ETag again.

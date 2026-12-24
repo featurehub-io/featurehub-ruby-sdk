@@ -133,6 +133,23 @@ config.extra_headers = { "X-Gateway-Key" => ENV.fetch("GATEWAY_KEY") }
 
 `x-featurehub`, `If-None-Match` and `Last-Event-ID` belong to the SDK, and are left out.
 
+#### Your own edge service
+
+To get features some other way, give the config something that creates a subclass of `FeatureHub::Sdk::EdgeService`. It overrides `poll` and `close`, and gives what it receives to `repository.notify`.
+
+With a server-evaluated key it also overrides `context_change(header)`, which is called when a context is built. **Use `repository.receiver_for(header)` there, not `repository.notify`**, with a new receiver for each request or connection. A receiver ignores everything once the user's attributes have changed, so features that arrive late are never taken for those of the new ones:
+
+```ruby
+class MyEdgeService < FeatureHub::Sdk::EdgeService
+  def context_change(header)
+    receiver = repository.receiver_for(header)
+    receiver.notify("features", fetch_features(header), "my-edge")
+  end
+end
+
+config.edge_service_provider(->(*args) { MyEdgeService.new(*args) })
+```
+
 ### 3. Check readiness and request feature state
 
 ```ruby

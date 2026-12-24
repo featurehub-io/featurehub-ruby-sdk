@@ -1,0 +1,214 @@
+# frozen_string_literal: true
+
+require "digest"
+require "json"
+require "uri"
+require_relative "../../support/fake_edge"
+
+# featurehub-protocol.yaml providers.context_change.requests: a request belongs to one context, with everything it says
+# and everything it brings. There is only ever one user, whose own attributes change (single_context.one_user).
+RSpec.describe "the requests of a server-evaluated context" do
+  # what each country's requests are answered with, once there is something: [status, body]
+  let(:answers) { Hash.new { |all, name| all[name] = Queue.new } }
+  let(:edge) do
+    FakeEdge.new do |request|
+      header = request.headers["x-featurehub"]
+      status, body = header ? answers[header.delete_prefix("country=")].pop : 200
+      [status, { "etag" => "\"#{header}\"" }, body || JSON.generate([{ features: [feature(header || "nobody")] }])]
+    end
+  end
+  let(:config) { FeatureHub::Sdk::FeatureHubConfig.new(edge.url, ["omuco/isaan/ling"]) }
+  let(:context) { config.new_context }
+  let(:events) { Queue.new }
+
+  before { %w[isaan bangkok].each { |name| answers[name] } }
+
+  after do
+    config.close
+    answers.each_value { |queue| 100.times { queue << 503 } }
+    edge.close
+  end
+
+  def feature(value)
+    { id: "1", key: "shop", version: 1, type: "STRING", value: value, l: false }
+  end
+
+  def wait_until
+    150.times do
+      return if yield
+
+      sleep(0.02)
+    end
+    raise "it did not happen"
+  end
+
+  def sent
+    edge.requests.map { |request| request.headers["x-featurehub"] }
+  end
+
+  %i[use_polling_edge_service use_passive_polling_edge_service].each do |use|
+    describe "with #{use}" do
+      before do
+        config.public_send(use, 30)
+        config.add_connection_listener { |event| events << event }
+        config.init
+      end
+
+      # Changes to Bangkok while the request for Isaan is in flight, which is then answered
+      def supersede(answer)
+        old = Thread.new { context.country("isaan").build }
+        wait_until { sent.size == 2 }
+        new = Thread.new { context.country("bangkok").build }
+        edge_service = config.get_or_create_edge_service
+        wait_until { edge_service.current_context?("country=bangkok") }
+        answers["isaan"] << answer
+        wait_until { sent.size == 3 }
+        yield
+        expect([old.join(2), new.join(2)]).to eq([old, new])
+      end
+
+      # conformance: context-and-sha-match
+      it "say the same context in the header and in the contextSha" do
+        answers.each_value { |queue| 100.times { queue << 200 } }
+        [0, 1, 3, 10, 30].each do |gap|
+          threads = %w[isaan bangkok].map do |name|
+            Thread.new { context.country(name).build }.tap { sleep(gap / 1000.0) }
+          end
+          threads.each(&:join)
+        end
+        expect(sent).to include("country=isaan", "country=bangkok")
+        edge.requests.each do |request|
+          header = request.headers["x-featurehub"]
+          sha = URI.decode_www_form(URI(request.target).query).to_h["contextSha"]
+          expect(sha).to eq(header ? Digest::SHA256.hexdigest(header) : "0")
+          # nor may it say that the features of other attributes are held
+          expect([nil, "\"#{header}\""]).to include(request.headers["if-none-match"])
+        end
+      end
+
+      # conformance: superseded-rejection
+      [403, 404, 236, [236, "not JSON"]].each do |answer|
+        it "do not stop the next context's, if answered with #{answer} once it has changed" do
+          supersede(answer) { answers["bangkok"] << 200 }
+          expect([context.string("shop"), config.repository.ready?]).to eq(["country=bangkok", true])
+          expect([config.connection_failed?, config.environment_stale?, events.size]).to eq([false, false, 0])
+        end
+      end
+
+      it "leave the next context's to find out for itself" do
+        supersede(403) { answers["bangkok"] << 403 }
+        expect([config.connection_failed?, events.size, sent.size]).to eq([true, 1, 3])
+      end
+    end
+  end
+
+  # conformance: transport-late-features
+  describe "made by an application's own edge service" do
+    let(:connection) do
+      Class.new(FeatureHub::Sdk::EdgeService) do
+        attr_reader :receivers
+
+        def context_change(header)
+          (@receivers ||= []) << repository.receiver_for(header)
+        end
+      end
+    end
+    let(:repository) { config.repository }
+    let(:receivers) { config.get_or_create_edge_service.receivers }
+
+    before do
+      config.edge_service_provider(connection.method(:new))
+      config.add_connection_listener { |event| events << event }
+    end
+
+    def shop(value, version: 1)
+      JSON.parse(JSON.generate(feature(value).merge(version: version)))
+    end
+
+    it "bring nothing once the context has changed" do
+      %w[isaan bangkok].each { |name| context.country(name).build }
+      late = receivers.first
+      late.notify("features", [shop("isaan's", version: 9)])
+      late.notify("feature", shop("isaan's", version: 9))
+      late.notify("failed", nil)
+      late.mark_environment_stale
+      expect([repository.ready?, repository.extract_feature_state, events.size]).to eq([false, [], 0])
+
+      receivers.last.notify("features", [shop("bangkok's")])
+      late.notify("features", [shop("isaan's", version: 9)])
+      late.notify("delete_feature", shop("isaan's", version: 9))
+      expect([context.string("shop"), repository.ready?]).to eq(["bangkok's", true])
+      expect(late).not_to be_current
+    end
+
+    it "bring everything until then" do
+      context.country("isaan").build
+      receivers.last.notify("features", [shop("juad")])
+      receivers.last.notify("feature", shop("tofu", version: 2))
+      expect(context.string("shop")).to eq("tofu")
+      receivers.last.notify("delete_feature", shop("tofu", version: 2))
+      expect(context.string("shop")).to be_nil
+      receivers.last.mark_environment_stale
+      receivers.last.notify("failed", nil)
+      expect(Array.new(2) { events.pop }).to eq(%i[environment_stale connection_failed])
+    end
+
+    it "are used again if the context changes back" do
+      %w[isaan bangkok isaan].each { |name| context.country(name).build }
+      expect(receivers.size).to eq(3)
+      receivers.last.notify("features", [shop("juad")])
+      expect(context.string("shop")).to eq("juad")
+    end
+
+    it "start again with a new connection" do
+      context.country("isaan").build
+      config.force_new_edge_service
+      repository.receiver_for("").notify("features", [shop("juad")])
+      expect(config.new_context.string("shop")).to eq("juad")
+    end
+
+    it "are still for the current context if it is not said which they are for" do
+      context.country("isaan").build
+      repository.notify("features", [shop("juad")])
+      expect(context.string("shop")).to eq("juad")
+    end
+
+    it "are never resolved as those of the new attributes, while they change" do
+      context.country("isaan").build
+      finished = false
+      late = Thread.new do
+        receivers.last(3).each { |receiver| receiver.notify("features", [shop(receiver.context)]) } until finished
+      end
+      wrong = Array.new(500) do |i|
+        name = i.even? ? "bangkok" : "isaan"
+        read = context.country(name).build.string("shop")
+        [name, read] unless [nil, "country=#{name}"].include?(read)
+      end
+      finished = true
+      late.join
+      expect(wrong.compact).to eq([])
+    end
+  end
+
+  # conformance: client-default-headers
+  it "do not take the SDK's own headers from Faraday's defaults" do
+    answers["isaan"] << 200
+    defaults = Faraday.default_connection_options
+    begin
+      Faraday.default_connection_options = {
+        headers: { "X-FeatureHub" => "country=bangkok", "If-None-Match" => "fiona", "Last-Event-ID" => "1",
+                   "X-Uni" => "juad" }
+      }
+      config.use_polling_edge_service(30)
+      config.init
+      context.country("isaan").build
+      config.feature_updater.update("shop", value: "tofu")
+    ensure
+      Faraday.default_connection_options = defaults
+    end
+    expect(sent).to eq([nil, "country=isaan", nil])
+    edge.requests.each do |request|
+      expect(request.headers.values_at("if-none-match", "last-event-id", "x-uni")).to eq([nil, nil, "juad"])
+    end
+  end
+end

@@ -40,6 +40,7 @@ module FeatureHub
           f.options.params_encoder = EdgeUrl::AsWritten
           f.adapter :net_http
         end
+        ExtraHeaders.remove_defaults(@conn)
       end
 
       # @param key [String, Symbol] the feature's key

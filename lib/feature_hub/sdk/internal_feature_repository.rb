@@ -40,6 +40,9 @@ module FeatureHub
 
       def new_connection; end
 
+      # Called with the header of a context that has been built, before its features are asked for
+      def context_changed(_header); end
+
       # Called with the header of the context whose features the block gives to the repository
       def load_for(_header)
         yield

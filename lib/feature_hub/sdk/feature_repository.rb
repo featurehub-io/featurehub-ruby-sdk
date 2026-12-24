@@ -27,6 +27,8 @@ module FeatureHub
         @ready = false
         # the header of the context whose features these are; nil if no connection has given any
         @loaded_for = nil
+        # the header of the context that was built last; empty if there has been none on this connection
+        @current_context = ""
         @logger = logger
         @connection_listeners = []
         @connection_events = []
@@ -39,6 +41,49 @@ module FeatureHub
       def notify(status, data, source = "unknown")
         @update_lock.synchronize { apply_update(status, data, source) }
         connection_event(:connection_failed) if %w[failed failure].include?(status.to_s)
+      end
+
+      # What an application's own edge service should give a context's features to, if it sends the context: make one
+      # for each request or connection, with the header that context_change was given. It ignores everything once
+      # the context has changed. (Features given to notify are taken to be the current context's.)
+      def receiver_for(header)
+        ContextReceiver.new(self, header)
+      end
+
+      # Used by ContextReceiver. Deciding whether the context is the current one and applying the update are one step.
+      def notify_for(header, status, data, source)
+        listeners = nil
+        @update_lock.synchronize do
+          return false unless current_context?(header)
+
+          if status.to_s == "features"
+            load_for(header.to_s) { apply_update(status, data, source) }
+          else
+            apply_update(status, data, source)
+          end
+          listeners = record_event(:connection_failed) if %w[failed failure].include?(status.to_s)
+        end
+        tell_all(listeners, :connection_failed)
+        true
+      end
+
+      # Used by ContextReceiver
+      def mark_environment_stale_for(header)
+        listeners = @update_lock.synchronize do
+          return false unless current_context?(header)
+
+          record_event(:environment_stale)
+        end
+        tell_all(listeners, :environment_stale)
+        true
+      end
+
+      def context_changed(header)
+        @update_lock.synchronize { @current_context = header.to_s }
+      end
+
+      def current_context?(header)
+        @current_context == header.to_s
       end
 
       # Whether FeatureHub has rejected the connection, so that there will be no more updates from it
@@ -74,7 +119,10 @@ module FeatureHub
 
       # Called when there is a new connection, as what happened to the last one no longer applies
       def new_connection
-        @update_lock.synchronize { @connection_events = [] }
+        @update_lock.synchronize do
+          @connection_events = []
+          @current_context = ""
+        end
       end
 
       # Called with the header of the context whose features the block gives to the repository. While they are being
@@ -167,14 +215,23 @@ module FeatureHub
       # Returns whether this is the first time. The listeners are not called while holding the lock, as they may wait
       # for something that needs it.
       def connection_event(event)
-        listeners = @update_lock.synchronize do
-          return false if @connection_events.include?(event)
+        listeners = record_event(event)
+        tell_all(listeners, event)
+        !listeners.nil?
+      end
+
+      # Returns the listeners to tell, or nil if it has happened already
+      def record_event(event)
+        @update_lock.synchronize do
+          next if @connection_events.include?(event)
 
           @connection_events += [event]
           @connection_listeners
         end
-        listeners.each { |listener| tell(listener, event) }
-        true
+      end
+
+      def tell_all(listeners, event)
+        listeners&.each { |listener| tell(listener, event) }
       end
 
       def tell(listener, event)
@@ -218,7 +275,7 @@ module FeatureHub
           notify_raw_listeners_async { |l| l.process_update(data, source) }
           @logger&.debug("[featurehubsdk] single feature update from #{source} are #{data}")
         when :delete_feature
-          return unless data && data["key"]
+          return unless data && (data["key"] || data["id"])
 
           delete_feature(data)
           notify_raw_listeners_async { |l| l.delete_feature(data, source) }
@@ -227,7 +284,8 @@ module FeatureHub
       end
 
       def delete_feature(data)
-        feat = @features[data["key"].to_sym]
+        # by its id whatever its key, as it may have been renamed
+        feat = holder_with_id(data["id"]) || @features[data["key"]&.to_sym]
         # a late delete of the old feature must not remove one that was made again with its key
         return if feat.nil? || made_again?(feat.feature_state, data)
 
@@ -251,16 +309,42 @@ module FeatureHub
       # This is every feature there is, so any others have gone. A shared store's may be out of date, though, unless it
       # is the only source.
       def update_features(data, only_source, from_feature_hub)
-        one_for_each_key(data, from_feature_hub).each do |feature|
-          update_feature(feature) do |holder|
-            only_source || (from_feature_hub && made_again?(feature, holder.feature_state))
+        held = held_by_id
+        features = one_for_each_key(data, from_feature_hub)
+        accepted = only_source || from_feature_hub ? features : accepted_from_store(features, held)
+        accepted.each do |feature|
+          replace_feature(feature) do |holder|
+            only_source || renamed?(feature, held) || made_again?(feature, holder.feature_state)
           end
         end
 
         keys = data.to_set { |feature| feature["key"].to_sym }
+        # a feature stays where it is if the store has it with a key from before it was renamed
+        (features - accepted).each { |feature| keys << held[feature["id"]]["key"].to_sym if held.key?(feature["id"]) }
         @features.to_a.each do |key, holder|
           holder.update_feature_state(nil) if holder.exists? && !keys.include?(key)
         end
+      end
+
+      # A shared store's features, without those that would undo a rename, or replace a newer feature that has the key
+      def accepted_from_store(features, held)
+        loop do
+          moving = features.select { |feature| renamed?(feature, held) }.to_set { |feature| feature["id"] }
+          accepted = features.select { |feature| accepts?(feature, held, moving) }
+          return accepted if accepted.size == features.size
+
+          # one that is not to move still has its key
+          features = accepted
+        end
+      end
+
+      def accepts?(feature, held, moving)
+        return false if renamed?(feature, held) && !replaces?(feature, held[feature["id"]])
+
+        other = @features[feature["key"].to_sym]&.feature_state
+        return true if other.nil? || !made_again?(feature, other) || moving.include?(other["id"])
+
+        replaces?(feature, other)
       end
 
       # The environments of several API keys can have the same key, and would replace each other's every time, so
@@ -313,8 +397,34 @@ module FeatureHub
         @raw_listener_executor
       end
 
-      # The block says whether to replace the feature held even if its version is higher
+      # A single update. A feature is its id, so if that is held with another key, it has been renamed.
       def update_feature(feature_state)
+        renamed = holder_with_id(feature_state["id"])
+        return replace_feature(feature_state) if renamed.nil? || renamed.key == feature_state["key"].to_sym
+        return unless replaces?(feature_state, renamed.feature_state)
+
+        other = @features[feature_state["key"].to_sym]
+        return if other&.exists? && !replaces?(feature_state, other.feature_state)
+
+        replace_feature(feature_state)
+        renamed.update_feature_state(nil)
+      end
+
+      def holder_with_id(id)
+        @features.values.find { |holder| holder.id == id } unless id.nil?
+      end
+
+      def held_by_id
+        extract_feature_state.reject { |feature| feature["id"].nil? }.to_h { |feature| [feature["id"], feature] }
+      end
+
+      # Whether it is among those held, with another key
+      def renamed?(feature_state, held)
+        held.key?(feature_state["id"]) && held[feature_state["id"]]["key"].to_s != feature_state["key"].to_s
+      end
+
+      # The block says whether to replace the feature held even if its version is higher
+      def replace_feature(feature_state)
         key = feature_state["key"].to_sym
         holder = @features[key]
         unless holder
@@ -322,7 +432,7 @@ module FeatureHub
           return
         end
 
-        return unless replaces?(feature_state, holder) || (block_given? && yield(holder))
+        return unless replaces?(feature_state, holder.feature_state) || (block_given? && yield(holder))
 
         holder.update_feature_state(feature_state)
       end
@@ -335,11 +445,12 @@ module FeatureHub
 
       # A server-evaluated feature changes value, but not version, with the context; and a store's feature can have
       # the same version as FeatureHub's, but another lock, say.
-      def replaces?(feature_state, holder)
-        return feature_state["version"] > holder.version if feature_state["version"] != holder.version
+      def replaces?(feature_state, held)
+        version = held["version"] || -1
+        return feature_state["version"] > version if feature_state["version"] != version
 
-        held = holder.feature_state
-        %w[value v l id type].any? { |field| feature_state[field] != held[field] }
+        %w[value v l id key type].any? { |field| feature_state[field] != held[field] } ||
+          (feature_state["strategies"] || []) != (held["strategies"] || [])
       end
     end
   end

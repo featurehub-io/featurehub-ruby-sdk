@@ -8,7 +8,7 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
   let(:timer) { instance_double(Concurrent::TimerTask) }
   let(:interval) { 0 }
   let(:logger) { double("logger") }
-  let(:conn) { instance_double(Faraday::Connection) }
+  let(:conn) { instance_double(Faraday::Connection, headers: {}) }
   let(:resp) { instance_double(Faraday::Response) }
 
   context "when polling" do

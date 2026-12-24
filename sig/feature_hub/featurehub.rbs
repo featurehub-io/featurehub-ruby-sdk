@@ -223,6 +223,20 @@ module FeatureHub
       def load_for: (String header) { () -> void } -> void
 
       def loaded_for?: (String header) -> bool
+
+      def context_changed: (String header) -> void
+    end
+
+    class ContextReceiver
+      attr_reader context: String
+
+      def initialize: (FeatureHubRepository repository, String? context) -> void
+
+      def notify: (String status, untyped data, ?String source) -> bool
+
+      def mark_environment_stale: -> bool
+
+      def current?: -> bool
     end
 
     class FeatureHubRepository < InternalFeatureRepository
@@ -267,6 +281,14 @@ module FeatureHub
       def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
 
       def replace_features: (Array[FeatureState] features, String source) -> void
+
+      def receiver_for: (String? header) -> ContextReceiver
+
+      def current_context?: (String header) -> bool
+
+      def notify_for: (String header, String status, untyped data, String source) -> bool
+
+      def mark_environment_stale_for: (String header) -> bool
 
       def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
     end

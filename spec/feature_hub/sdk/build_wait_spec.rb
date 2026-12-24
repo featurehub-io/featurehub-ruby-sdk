@@ -105,8 +105,9 @@ RSpec.describe "waiting for a changed context" do
       it "ends for both when the key is rejected" do
         threads = [change_to("ling", requests: 2), change_to("orm")]
         answers["ling"] << 403
+        answers["orm"] << 403
         expect(threads.map { |thread| thread.join(2) }).to eq(threads)
-        expect([config.connection_failed?, sent.size]).to eq([true, 2])
+        expect([config.connection_failed?, sent.size]).to eq([true, 3])
       end
 
       # conformance: direct-context-change-limit

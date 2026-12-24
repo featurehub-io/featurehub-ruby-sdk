@@ -188,9 +188,17 @@ module FeatureHub
         shutdown_task
       end
 
-      def stopped_task
-        @task_lock.synchronize { @stopped = true }
+      # Stops polling for good because of the answer to this context's request. Returns false, having changed nothing,
+      # if the context has changed since: the new one's request is still made, and finds out for itself.
+      def stop_for(context)
+        @context_lock.synchronize do
+          return false if context != @context
+
+          @task_lock.synchronize { @stopped = true }
+          yield if block_given?
+        end
         shutdown_task
+        true
       end
 
       def shutdown_task
@@ -226,15 +234,9 @@ module FeatureHub
             success(resp, context)
           when 236
             success(resp, context)
-            stopped_task
-            @repository.mark_environment_stale unless @cancel
+            @repository.mark_environment_stale if stop_for(context) && !@cancel
           when 400..499 # the key is not accepted, and asking again will not change that
-            @logger&.error("featurehub: API key rejected with status #{resp.status}, stopping polling")
-            closed = @cancel
-            @cancel = true
-            # before telling listeners, who may ask for features; if closed, it is no longer the repository's connection
-            stopped_task
-            @repository.notify("failed", nil, "polling") unless closed
+            rejected(resp.status, context)
           when 503 # dacha busy
             @logger&.debug("featurehub: dacha is busy, trying again")
           else
@@ -250,6 +252,16 @@ module FeatureHub
       end
 
       # rubocop:enable Naming/AccessorMethodName
+
+      def rejected(status, context)
+        closed = @cancel
+        # before telling listeners, who may ask for features
+        return unless stop_for(context) { @cancel = true }
+
+        @logger&.error("featurehub: API key rejected with status #{status}, stopping polling")
+        # if closed, it is no longer the repository's connection
+        @repository.notify("failed", nil, "polling") unless closed
+      end
 
       def success(resp, context)
         features = features_of(JSON.parse(resp.body))
@@ -295,6 +307,7 @@ module FeatureHub
           f.adapter :net_http
           f.options.timeout = @timeout
         end
+        ExtraHeaders.remove_defaults(@conn)
       end
     end
   end

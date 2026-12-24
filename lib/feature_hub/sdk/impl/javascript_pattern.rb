@@ -28,6 +28,10 @@ module FeatureHub
 
         ASSERTION = /[$^]|\\b/i
 
+        # \k is the letter k unless the pattern has a group with a name
+        NAMED_GROUP = /\A(?:\\.|\[(?:\\.|[^\]\\])*\]|(?!\(\?<[^=!])[^\\\[])*\(\?<[^=!]/m
+        NAMED_REFERENCE = /\\k<[[:alpha:]_$][[:word:]$]*>/
+
         private_constant(*constants(false))
 
         # Raises a RegexpError if the pattern is not valid
@@ -37,6 +41,7 @@ module FeatureHub
 
         def initialize(pattern)
           @scanner = StringScanner.new(pattern)
+          @named_groups = NAMED_GROUP.match?(pattern)
         end
 
         def translate
@@ -66,7 +71,7 @@ module FeatureHub
           # options, comments and the like are Ruby's alone
           raise RegexpError, "invalid group" if @scanner.check(/\(\?(?!:|=|!|<)/)
 
-          token = @scanner.scan(ESCAPE) || @scanner.getch
+          token = (@scanner.scan(NAMED_REFERENCE) if @named_groups) || @scanner.scan(ESCAPE) || @scanner.getch
           # {,2} is a quantifier in Ruby
           return "\\{" if token == "{"
 
@@ -103,6 +108,12 @@ module FeatureHub
         end
 
         def plain(token)
+          if token == "\\k"
+            raise RegexpError, "invalid named reference" if @named_groups
+
+            return "k"
+          end
+
           ONLY_THEMSELVES.match?(token) ? token[1] : token
         end
       end

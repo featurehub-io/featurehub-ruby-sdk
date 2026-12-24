@@ -14,6 +14,11 @@ module FeatureHub
                        .reject { |name, _| RESERVED.include?(name.downcase) }
                        .freeze
       end
+
+      # An application can give every Faraday connection headers of its own (Faraday.default_connection_options)
+      def remove_defaults(connection)
+        RESERVED.each { |name| connection.headers.delete(name) }
+      end
     end
   end
 end

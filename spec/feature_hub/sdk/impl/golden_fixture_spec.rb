@@ -57,9 +57,25 @@ RSpec.describe "rollout strategies conformance" do
    ["^a[^]b$", "a\nb", true], ['^\s$', "\u00a0", true], ['^\S$', "\u00a0", false], ['^[\S]$', "\u2003", false],
    ["^a.b$", "a\rb", false], ["[]", "a", false], ['é\b', "é", false], ['\bé', "aé", true], ['^\h\Z$', "hZ", true],
    ["^[a&&b]+$", "a&b", true], ["^{,2}$", "{,2}", true], ["^[+--]+$", "+,-", true], ["a++", "aa", false],
-   ["^*", "a", false], ["(?i)LING", "ling", false], ["(?<=orm)korn", "ormkorn", true]].each do |pattern, text, result|
+   ["^*", "a", false], ["(?i)LING", "ling", false], ["(?<=orm)korn", "ormkorn", true],
+   ['^\p{L}$', "p{L}", true], ['^\p{L}$', "o", false], ['^\pL$', "pL", true], ['^\p{2}$', "pp", true],
+   ['^[\p{L}]$', "L", true], ['^[\p{L}]$', "o", false], ['^\P{L}$', "P{L}", true], ['^\P{L}$', "1", false],
+   ['^\k$', "k", true], ['^\k<a>$', "k<a>", true], ['^[\k]$', "k", true], ['^(?<!a)\k<a>$', "k<a>", true],
+   ['^[(?<a>]\k<a>$', "<k<a>", true], ['^\(?<a>\k<a>$', "(<a>k<a>", true], ['^(?<a>or|m)\k<a>$', "oror", true],
+   ['^(?<a>or|m)\k<a>$', "orm", false], ['(?<a>m)\k', "mk", false],
+   ['(?<a>m)[\k]', "mk", false], ['(?<a>m)\k<b>', "mm", false], ["(?<a>m)\\k'a'", "mm", false]]
+    .each do |pattern, text, result|
     it "finds #{pattern} in #{text.inspect}: #{result}" do
       expect(matches?("STRING", "REGEX", pattern, text)).to be(result)
+    end
+  end
+
+  # matchers.unicode_vectors: a composed letter is not the same as one that is decomposed
+  [["EQUALS", "\u00e9", "e\u0301", false], ["NOT_EQUALS", "\u00e9", "e\u0301", true],
+   ["ENDS_WITH", "\u00e9", "cafe\u0301", false], ["STARTS_WITH", "e", "e\u0301", true],
+   ["INCLUDES", "\u0301", "e\u0301", true]].each do |conditional, value, supplied, result|
+    it "evaluates #{supplied.dump} #{conditional} #{value.dump} as #{result}" do
+      expect(matches?("STRING", conditional, value, supplied)).to be(result)
     end
   end
 
