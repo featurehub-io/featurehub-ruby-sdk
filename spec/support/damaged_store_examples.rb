@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-# feature-store.yaml repository_rules.store-set-with-nothing-valid and redis_store.attach.like_attaching. Needs client,
-# config, store, seed, stored, feature, ling, orm, tofu, store_text, and break_reads and break_writes, which make every
-# read or write fail until the block they return is called.
+# feature-store.yaml repository_rules.store-set-with-nothing-valid and redis_store.attach.like_attaching. Needs
+# client, config, store, seed, stored, feature, ling, orm, tofu, store_text, empty, and break_reads and break_writes,
+# which make every read or write fail until the block they return is called.
 RSpec.shared_examples "a store that can be damaged, or out of reach" do
   let(:repository) { config.repository }
 
@@ -31,8 +31,9 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
     end
   end
 
+  # and featurehub-protocol.yaml conformance version-not-a-number
   it "skips only what is not a feature" do
-    store_text.call(JSON.generate([nil, ling, {}]))
+    store_text.call(JSON.generate([nil, ling, {}, orm.merge("version" => "5"), tofu.merge("version" => "kwong")]))
     store
     expect([held, repository.ready?]).to eq([%w[ling], true])
   end
@@ -82,6 +83,25 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
         expect(stored).to eq([unwritten])
         store.send(:refresh)
         expect(repository.feature("ling_key").version).to eq(5)
+      end
+    end
+
+    # feature-store.yaml redis_store.on_update.full_set_with_older
+    context "of a newer version, with a store that is then emptied, or a set that has it with another key" do
+      let(:unwritten) { feature("ling", 5, "always wonder") }
+
+      it "writes the newer one to the empty store" do
+        empty.call
+        repository.notify("features", [ling], "polling")
+        expect(stored).to eq([unwritten])
+      end
+
+      it "writes the one with the new key, as it has been renamed" do
+        renamed = feature("ling", 2).merge("key" => "sirilak")
+        repository.notify("features", [renamed], "polling")
+        expect(stored).to eq([renamed])
+        store.send(:refresh)
+        expect([repository.value("sirilak"), repository.value("ling_key")]).to eq(["kwong pastry", nil])
       end
     end
 

@@ -926,6 +926,7 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
   end
 
   it_behaves_like "a store that can be damaged, or out of reach" do
+    let(:empty) { -> { client.flush } }
     let(:store_text) { ->(text) { client.set(item_key, text, 0, { raw: true, compress: false }) } }
 
     def break_writes

@@ -195,6 +195,7 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
   end
 
   it_behaves_like "a store that can be damaged, or out of reach" do
+    let(:empty) { -> { client.flushdb } }
     let(:store_text) do
       lambda do |text|
         client.set(features_key, text)
