@@ -39,16 +39,26 @@ module FeatureHub
         @enabled = ENV.fetch("FEATUREHUB_OVERRIDE_FEATURES", "false") == "true"
       end
 
-      def intercepted_value(feature_key, _repository, _feature_state)
+      def intercepted_value(feature_key, _repository, feature_state)
         if @enabled
           found = ENV.fetch("FEATUREHUB_#{sanitize_feature_name(feature_key.to_s)}", nil)
-          return [true, found] unless found.nil?
+          return convert(found, feature_state && feature_state["type"]) unless found.nil?
         end
 
         [false, nil]
       end
 
       private
+
+      # An environment variable is always a string. One that is not a number does not override a number.
+      def convert(found, type)
+        if type == FeatureValueType::NUMBER
+          number = Float(found, exception: false)
+          return [!number.nil?, number]
+        end
+
+        [true, InterceptorValue.new(found).cast(type)]
+      end
 
       def sanitize_feature_name(key)
         key.tr(" ", "_")

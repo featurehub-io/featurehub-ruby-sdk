@@ -29,36 +29,38 @@ module FeatureHub
       def initialize(repo, attrs = nil)
         @repo = repo
         @attributes = {}
+        # those given as lists, which are not the same as one value for a percentage
+        @lists = Set.new
         assign(attrs) if attrs
       end
 
       def user_key(value)
-        @attributes[ContextKeys::USERKEY] = [value]
+        set(ContextKeys::USERKEY, value)
         self
       end
 
       def session_key(value)
-        @attributes[ContextKeys::SESSION] = [value]
+        set(ContextKeys::SESSION, value)
         self
       end
 
       def country(value)
-        @attributes[ContextKeys::COUNTRY] = [value]
+        set(ContextKeys::COUNTRY, value)
         self
       end
 
       def device(value)
-        @attributes[ContextKeys::DEVICE] = [value]
+        set(ContextKeys::DEVICE, value)
         self
       end
 
       def platform(value)
-        @attributes[ContextKeys::PLATFORM] = [value]
+        set(ContextKeys::PLATFORM, value)
         self
       end
 
       def version(value)
-        @attributes[ContextKeys::VERSION] = [value]
+        set(ContextKeys::VERSION, value)
         self
       end
 
@@ -66,14 +68,11 @@ module FeatureHub
       def attribute_value(key, values)
         return self if key.nil? || key.to_s.empty?
 
-        if values.nil? || values.empty?
+        # an empty list is kept: a date that has no value is not the same as no date, which is taken to be now
+        if [nil, "", {}].include?(values)
           @attributes.delete(key.to_sym)
         else
-          @attributes[key.to_sym] = if values.is_a?(Array)
-                                      values
-                                    else
-                                      [values]
-                                    end
+          store(key.to_sym, values)
         end
 
         self
@@ -101,13 +100,24 @@ module FeatureHub
         (@attributes[key.to_sym] || [default_val]).compact
       end
 
+      # Whether the context has the attribute, even if only as a list without values
+      def attribute?(key)
+        @attributes.key?(key.to_sym)
+      end
+
+      # Whether the attribute was given as a list
+      def list?(key)
+        attribute?(key) && @lists.include?(key.to_sym)
+      end
+
+      # Whether the attribute was given as a list with nothing in it, not even nil
+      def empty_list?(key)
+        @attributes[key.to_sym] == []
+      end
+
       def default_percentage_key
-        key = @attributes[ContextKeys::SESSION] || @attributes[ContextKeys::USERKEY]
-        if key.nil? || key.empty?
-          nil
-        else
-          key[0]
-        end
+        name = [ContextKeys::SESSION, ContextKeys::USERKEY].find { |key| attribute?(key) }
+        name && get_attr(name).map { |value| ContextHeader.wire_value(value) }.join(",")
       end
 
       def enabled?(key)
@@ -160,47 +170,81 @@ module FeatureHub
       def build_sync
         self
       end
+
+      private
+
+      def set(key, value)
+        value.nil? ? @attributes.delete(key) : store(key, value)
+      end
+
+      def store(key, value)
+        list = value.is_a?(Array)
+        list ? @lists.add(key) : @lists.delete(key)
+        @attributes[key] = list ? value : [value]
+      end
+
+      # A config gives a Proc for its connection at the time, which is nil once it is closed
+      def connection
+        @edge.is_a?(Proc) ? @edge.call : @edge
+      end
     end
 
     # represents the strategies being evaluated locally
     class ClientEvalFeatureContext < ClientContext
-      def initialize(repo, edge)
+      def initialize(repo, edge, logger = nil)
         super(repo)
 
         @edge = edge
+        @logger = logger
       end
 
       def build
-        @edge&.poll
+        connection&.poll
         self
       end
 
       def build_sync
         self
       end
+
+      def feature(key)
+        EdgeService.refresh(connection, @logger)
+        super
+      end
     end
 
     # context used when evaluating server side
     class ServerEvalFeatureContext < ClientContext
-      def initialize(repo, edge)
+      # one_user is shared by all the contexts of a config; nil if they can be for anyone
+      def initialize(repo, edge, logger = nil, one_user: OneUser.new)
         super(repo)
 
+        @one_user = one_user
+        # the attributes as last built
+        @built = [{}, Set.new]
+
         @edge = edge
+        @logger = logger
         @old_header = nil
+        # the connection that was given it
+        @told = nil
       end
 
+      # Raises an ArgumentError, and puts the attributes back as they were, if they are another user's
       def build
-        return self unless @edge
+        edge = connection
+        new_header = ContextHeader.x_featurehub_header(@attributes)
+        # a connection that cannot be given a context says nothing about whose it is
+        edge.check_context(new_header) if edge.respond_to?(:check_context)
+        check_user
 
-        new_header = @attributes.map { |k, v| "#{k}=#{URI.encode_www_form_component(v[0].to_s)}" } * "&"
-
-        if @old_header.nil? && new_header.empty?
-          @edge.poll
-        elsif new_header != @old_header
+        if edge.nil?
+          # it is closed, so the features held are not this context's unless it is the last one's
           @old_header = new_header
-          @repo.not_ready!
-
-          @edge.context_change(new_header)
+        elsif @old_header.nil? && new_header.empty? && !another_context?(edge)
+          edge.poll
+        else
+          change_context(edge, new_header)
         end
 
         self
@@ -208,6 +252,57 @@ module FeatureHub
 
       def build_sync
         build
+      end
+
+      def feature(key)
+        EdgeService.refresh(connection, @logger)
+        state = super
+        return state unless @repo.respond_to?(:loaded_for?)
+
+        ContextFeatureState.new(key, @repo, state, self) { held_features }
+      end
+
+      private
+
+      def check_user
+        user_key = get_attr(ContextKeys::USERKEY).map { |value| ContextHeader.wire_value(value) }.join(",")
+        @one_user&.check(user_key.empty? ? nil : user_key)
+        @built = [copy_of(@attributes), @lists.dup]
+      rescue ArgumentError
+        @attributes = copy_of(@built.first)
+        @lists = @built.last.dup
+        raise
+      end
+
+      # The application may change a list, or text, that it gave
+      def copy_of(attributes)
+        attributes.transform_values { |values| values.map(&:dup) }
+      end
+
+      # What identifies the features held, if they are for the attributes as last built
+      def held_features
+        header = @old_header.to_s
+        load = @repo.respond_to?(:load_count) ? @repo.load_count : 0
+        [header, load] if @repo.loaded_for?(header)
+      end
+
+      def another_context?(edge)
+        edge.respond_to?(:current_context?) && !edge.current_context?("")
+      end
+
+      def change_context(edge, new_header)
+        # another context may have asked for the same since, or for its own
+        knows_context = edge.respond_to?(:current_context?)
+        current = knows_context && edge.current_context?(new_header)
+        return if !knows_context && new_header == @old_header && edge.equal?(@told)
+
+        @old_header = new_header
+        @told = edge
+        # first, so that nothing for the last context can make it ready again
+        @repo.context_changed(new_header) if @repo.respond_to?(:context_changed)
+        @repo.not_ready! unless current
+        # if it is the current one, this waits for its features, or asks again if they could not be fetched
+        edge.context_change(new_header)
       end
     end
   end

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "monitor"
+
 module FeatureHub
   module Sdk
     # interface style definition for all edge services
@@ -11,6 +13,8 @@ module FeatureHub
         @api_keys = api_keys
         @edge_url = edge_url
         @logger = logger
+        # which of the repository's connections this is
+        @connection = repository.connection if repository.respond_to?(:connection)
       end
 
       # abstract
@@ -19,28 +23,136 @@ module FeatureHub
       # abstract
       def context_change(new_header) end
 
-      # abstract
+      # abstract. A connection that has been closed is never opened again: the config makes another.
       def close; end
+
+      # Called when a feature is asked for: only passive polling does anything
+      def refresh_if_stale; end
+
+      # Gives the repository a context's features. Returns false if they are not used, as the context has changed, or
+      # there is another connection by now. An
+      # application's own repository need not know about contexts. The change is the repository's change_of the context,
+      # if it is known.
+      def notify_features(type, features, source, context, change: nil)
+        if @repository.respond_to?(:notify_for)
+          return @repository.notify_for(context.to_s, type, features, source,
+                                        **{ change: change, connection: @connection }.compact)
+        end
+
+        if @repository.respond_to?(:load_for)
+          @repository.load_for(context.to_s) { @repository.notify(type, features, source) }
+        else
+          @repository.notify(type, features, source)
+        end
+        true
+      end
+
+      # Says that there will be no more updates, unless there is another connection by now
+      def notify_failed(status, source)
+        return @repository.notify(status, nil, source) unless @connection
+
+        @repository.connection_ended(@connection, :connection_failed)
+      end
+
+      def notify_stale
+        return @repository.mark_environment_stale unless @connection
+
+        @repository.connection_ended(@connection, :environment_stale)
+      end
+
+      # An error's message, to log
+      def error_text(error)
+        EdgeUrl.error_text(error, @api_keys)
+      end
+      private :notify_features, :notify_failed, :notify_stale, :error_text
+
+      # An application's own edge service need not be one of these. If it fails, the features held are used.
+      def self.refresh(edge, logger = nil)
+        edge.refresh_if_stale if edge.respond_to?(:refresh_if_stale)
+      rescue StandardError => e
+        logger&.error("[featurehubsdk] unable to refresh the features: #{EdgeUrl.error_text(e)}")
+      end
+    end
+
+    # Who a server-evaluated key is for: the user of the first context that is built, or nobody if it has no user key
+    class OneUser
+      def initialize
+        @lock = Mutex.new
+        @known = false
+        @user_key = nil
+      end
+
+      # Raises an ArgumentError if it is for someone else
+      def check(user_key)
+        @lock.synchronize do
+          unless @known
+            @known = true
+            @user_key = user_key
+          end
+          return if @user_key == user_key
+        end
+        raise ArgumentError, "a server-evaluated API key is for one user, and this context is for another (having no " \
+                             "user key is another too): close this config and create a new one for each user, or use " \
+                             "a client-evaluated key"
+      end
     end
 
     # central dispatch class for FeatureHub SDK
     class FeatureHubConfig
       FALLBACK_ENVIRONMENT_ID = "569b0129-d53d-4516-a818-9154af601047"
 
-      attr_reader :edge_url, :api_keys, :client_evaluated, :logger
+      attr_reader :edge_url, :api_keys, :client_evaluated, :logger, :extra_headers
+
+      # A config with no connection to FeatureHub, whatever FEATUREHUB_EDGE_URL says: its features are only read from a
+      # RedisSessionStore or MemcacheSessionStore, which has to be created with it and never writes. Something else has
+      # to keep the store up to date: a process with a connection, and the same kind of store.
+      #
+      # @param api_key [String, nil] client-evaluated key, which names the environment and is not sent anywhere;
+      #   FEATUREHUB_CLIENT_API_KEY if nil
+      def self.read_only(api_key = nil, repository: nil, logger: nil)
+        api_key = ENV.fetch("FEATUREHUB_CLIENT_API_KEY", nil) if api_key.nil? || api_key.strip.empty?
+        if api_key.nil? || api_key.strip.empty?
+          raise ArgumentError, "read-only mode needs an API key, which names the environment"
+        end
+        raise ArgumentError, "read-only mode needs a client-evaluated API key" unless api_key.include?("*")
+        if api_key.strip.split("/")[-2].to_s.strip.empty?
+          raise ArgumentError,
+                "read-only mode needs an API key with an environment id, as nothing is stored without one"
+        end
+
+        config = new(nil, [api_key.strip], repository, nil, logger)
+        config.send(:only_read, api_key.strip)
+        config
+      end
+
+      # Whether features are only read from a shared store: see FeatureHubConfig.read_only
+      def read_only?
+        @read_only
+      end
+
+      # Called by a shared store when it is created with a read-only config
+      def add_read_only_store(store)
+        @read_only_store = store
+      end
 
       def initialize(edge_url = nil, api_keys = nil, repository = nil, edge_provider = nil, logger = nil) # rubocop:disable Metrics/ParameterLists
         @logger = logger
         @repository = repository || FeatureHub::Sdk::FeatureHubRepository.new(nil, @logger)
 
         @closed = false
+        # held to look at and change the connection, but not to use or close it, which can call the application
+        @edge_lock = Monitor.new
+        @extra_headers = {}
+        @read_only = false
+        @read_only_store = nil
+        @one_user = OneUser.new
 
         resolved_url = resolve_edge_url(edge_url)
         resolved_keys = resolve_api_keys(api_keys)
 
         if resolved_url && resolved_keys && !resolved_keys.empty?
           detect_client_evaluated(resolved_keys)
-          @edge_url = parse_edge_url(resolved_url)
+          @edge_url = EdgeUrl.normalise(resolved_url)
           @api_keys = resolved_keys
           @edge_service_provider = edge_provider || method(:create_default_provider)
         else
@@ -55,11 +167,41 @@ module FeatureHub
         @repository = repo || @repository
       end
 
+      # Headers to send with every request to FeatureHub, for an API gateway or a proxy in front of it. Set them before
+      # calling init or creating a context: a connection keeps those it started with.
+      def extra_headers=(headers)
+        @extra_headers = ExtraHeaders.clean(headers)
+      end
+
+      # Whether FeatureHub has rejected the connection, so that there will be no more updates from it
+      def connection_failed?
+        @repository&.connection_failed? || false
+      end
+
+      # Whether FeatureHub has said that it will not update this environment's features again
+      def environment_stale?
+        @repository&.environment_stale? || false
+      end
+
+      # Calls the listener, or the block, with :connection_failed or :environment_stale. See FeatureHubRepository.
+      def add_connection_listener(listener = nil, &)
+        @repository.add_connection_listener(listener, &)
+      end
+
+      # Changes features in FeatureHub, with the first API key
+      def feature_updater(timeout: FeatureUpdater::DEFAULT_TIMEOUT)
+        raise ArgumentError, "a feature updater needs a connection to FeatureHub" if @edge_url.nil?
+
+        FeatureUpdater.new(@edge_url, @api_keys.first, headers: @extra_headers, timeout: timeout, logger: @logger)
+      end
+
       def feature(key, attrs = nil)
+        EdgeService.refresh(@edge_service, @logger)
         @repository.feature(key, attrs)
       end
 
       def value(key, default_value = nil, attrs = nil)
+        EdgeService.refresh(@edge_service, @logger)
         @repository.value(key, default_value, attrs)
       end
 
@@ -73,16 +215,12 @@ module FeatureHub
       end
 
       def init
-        get_or_create_edge_service.poll
+        get_or_create_edge_service&.poll
         self
       end
 
       def force_new_edge_service
-        if @edge_service
-          @edge_service&.close
-          @edge_service = nil
-        end
-
+        take_edge_service&.close
         get_or_create_edge_service
       end
 
@@ -90,9 +228,15 @@ module FeatureHub
       def get_or_create_edge_service
         return nil if @closed
 
-        @edge_service = create_edge_service if @edge_service.nil?
+        if @read_only && @read_only_store.nil?
+          raise ArgumentError,
+                "read-only mode needs a RedisSessionStore or MemcacheSessionStore, created with this config"
+        end
 
-        @edge_service
+        @edge_lock.synchronize do
+          @edge_service = create_edge_service if @edge_service.nil? && !@closed
+          @edge_service
+        end
       end
       # rubocop:enable Naming/AccessorMethodName
 
@@ -100,31 +244,48 @@ module FeatureHub
         return nil if @closed
         return @edge_service_provider if edge_provider.nil?
 
-        @edge_service_provider = edge_provider
-
-        if @edge_service
-          @edge_service&.close
-          @edge_service = nil
+        previous = @edge_lock.synchronize do
+          @edge_service_provider = edge_provider
+          take_edge_service
         end
+        previous&.close
 
         edge_provider
       end
 
-      def use_polling_edge_service(interval = ENV.fetch("FEATUREHUB_POLL_INTERVAL",
-                                                        ENV.fetch("FEATUREHUB_POLLING_INTERVAL", "30")).to_i)
+      # Polls every interval seconds, or once only if it is 0. Without one, it is FEATUREHUB_CONNECT_INTERVAL, or 30.
+      def use_polling_edge_service(interval = nil)
+        interval ||= ConnectionSettings.new(@logger).interval || ConnectionSettings::DEFAULT_INTERVAL
+        interval = Float(interval) if interval.is_a?(String)
+        raise ArgumentError, "the polling interval cannot be negative" if interval.negative?
+
         @interval = interval
         @edge_service_provider = method(:create_polling_edge_provider)
       end
 
+      # Polls only when a feature is asked for, and at most every interval seconds, or once only if it is 0. Without
+      # one, it is FEATUREHUB_CONNECT_INTERVAL.
+      def use_passive_polling_edge_service(interval = nil)
+        @interval = interval ? ConnectionSettings.check_interval(interval) : ConnectionSettings.new(@logger).interval!
+        @edge_service_provider = method(:create_passive_polling_edge_provider)
+      end
+
+      # Streams, whatever the environment says. It needs a client-evaluated API key.
+      def use_streaming_edge_service
+        refuse_server_evaluated_streaming
+        @edge_service_provider = method(:create_streaming_edge_provider)
+      end
+
       def new_context
         get_or_create_edge_service
-
-        edge_service = @closed ? nil : @edge_service
+        edge_service = -> { @edge_service || get_or_create_edge_service }
 
         if @client_evaluated
-          ClientEvalFeatureContext.new(@repository, edge_service)
+          ClientEvalFeatureContext.new(@repository, edge_service, @logger)
         else
-          ServerEvalFeatureContext.new(@repository, edge_service)
+          # without a key nothing is evaluated for anyone
+          one_user = @one_user unless @api_keys.empty?
+          ServerEvalFeatureContext.new(@repository, edge_service, @logger, one_user: one_user)
         end
       end
 
@@ -139,14 +300,14 @@ module FeatureHub
       end
 
       def close_edge
-        return if @closed
+        edge_service = @edge_lock.synchronize do
+          return if @closed
 
+          @closed = true
+          take_edge_service
+        end
         @logger&.info("[featurehubsdk] edge now closed")
-        @closed = true
-        return if @edge_service.nil?
-
-        @edge_service.close
-        @edge_service = nil
+        edge_service&.close
       end
 
       def environment_id
@@ -158,32 +319,80 @@ module FeatureHub
 
       private
 
+      def only_read(api_key)
+        @read_only = true
+        @edge_url = nil
+        @api_keys = [api_key]
+        @client_evaluated = true
+      end
+
+      def take_edge_service
+        @edge_lock.synchronize do
+          edge_service = @edge_service
+          @edge_service = nil
+          edge_service
+        end
+      end
+
       def create_edge_service
+        return create_null_provider(@repository, @api_keys, @edge_url, @logger) if @read_only
+
+        # an application's own repository need not know about connections
+        @repository.new_connection if @repository.respond_to?(:new_connection)
         @edge_service_provider.call(@repository, @api_keys, @edge_url, @logger)
       end
 
       def create_polling_edge_provider(repo, api_keys, edge_url, logger)
-        FeatureHub::Sdk::PollingEdgeService.new(repo, api_keys, edge_url, @interval, logger)
+        FeatureHub::Sdk::PollingEdgeService.new(repo, api_keys, edge_url, @interval, logger, headers: @extra_headers)
+      end
+
+      def create_passive_polling_edge_provider(repo, api_keys, edge_url, logger)
+        FeatureHub::Sdk::PassivePollingEdgeService.new(repo, api_keys, edge_url, @interval, logger,
+                                                       headers: @extra_headers)
+      end
+
+      def create_streaming_edge_provider(repo, api_keys, edge_url, logger)
+        FeatureHub::Sdk::StreamingEdgeService.new(repo, api_keys, edge_url, logger, headers: @extra_headers)
+      end
+
+      def refuse_server_evaluated_streaming
+        return if @client_evaluated || @api_keys.empty?
+
+        raise ArgumentError, "a server-evaluated API key cannot be used for streaming: use polling, or a " \
+                             "client-evaluated key"
       end
 
       def create_default_provider(repo, api_keys, edge_url, logger)
-        if ENV["FEATUREHUB_POLL_INTERVAL"] || ENV["FEATUREHUB_POLLING_INTERVAL"]
-          use_polling_edge_service
-          create_polling_edge_provider(repo, api_keys, edge_url, logger)
+        settings = ConnectionSettings.new(logger)
+        case settings.mode
+        when "active"
+          use_polling_edge_service(settings.interval!)
+        when "passive"
+          use_passive_polling_edge_service(settings.interval!)
+        when "streaming"
+          if ConnectionSettings.env(ConnectionSettings::INTERVAL)
+            logger&.warn("[featurehubsdk] #{ConnectionSettings::INTERVAL} is not used by streaming")
+          end
+          use_streaming_edge_service
         else
-          FeatureHub::Sdk::StreamingEdgeService.new(repo, api_keys, edge_url, logger)
+          unless @client_evaluated
+            logger&.error("[featurehubsdk] a server-evaluated API key should be used with polling " \
+                          "(use_polling_edge_service): when streaming, building a context with attributes fails")
+          end
+          return create_streaming_edge_provider(repo, api_keys, edge_url, logger)
         end
+        @edge_service_provider.call(repo, api_keys, edge_url, logger)
       end
 
       def resolve_edge_url(edge_url)
-        url = edge_url.nil? || edge_url.strip.empty? ? ENV.fetch("FEATUREHUB_EDGE_URL", nil) : edge_url
-        url&.strip&.empty? ? nil : url
+        edge_url.nil? || edge_url.strip.empty? ? ConnectionSettings.env("FEATUREHUB_EDGE_URL") : edge_url
       end
 
       def resolve_api_keys(api_keys)
         return api_keys if api_keys.is_a?(Array) && !api_keys.empty?
 
-        [ENV.fetch("FEATUREHUB_CLIENT_API_KEY", nil), ENV.fetch("FEATUREHUB_SERVER_API_KEY", nil)].compact
+        [ConnectionSettings.env("FEATUREHUB_CLIENT_API_KEY") || ConnectionSettings.env("FEATUREHUB_SERVER_API_KEY")]
+          .compact
       end
 
       def create_null_provider(repo, api_keys, edge_url, logger)
@@ -194,14 +403,6 @@ module FeatureHub
         @client_evaluated = !api_keys.detect { |k| k.include?("*") }.nil?
         if api_keys.detect { |k| (@client_evaluated && !k.include?("*")) || (!@client_evaluated && k.include?("*")) }
           raise "api keys must all be of one type"
-        end
-      end
-
-      def parse_edge_url(edge_url)
-        if edge_url[-1] == "/"
-          edge_url
-        else
-          "#{edge_url}/"
         end
       end
     end

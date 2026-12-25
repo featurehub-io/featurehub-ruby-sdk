@@ -53,6 +53,67 @@ RSpec.describe FeatureHub::Sdk::LocalYamlStore do
       end
     end
 
+    it "takes the file as filename:" do
+      with_yaml_file("flagValues:\n  FLAG: true\n") do |path|
+        expect(repo).to receive(:notify).with("features", [include("key" => "FLAG")], "local-yaml")
+        FeatureHub::Sdk::LocalYamlStore.new(repo, filename: path)
+      end
+    end
+
+    it "logs why a file cannot be used" do
+      ["flagValues: [", "flagValues: 7\n", "- juad\n", "flagValues: false\n", "false\n"].each do |content|
+        with_yaml_file(content) do |path|
+          logger = instance_double(Logger)
+          expect(logger).to receive(:error).with(/unable to read features from #{path}/)
+          FeatureHub::Sdk::LocalYamlStore.new(repo, path, logger: logger)
+        end
+      end
+    end
+
+    it "gives way to FeatureHub's features" do
+      repository = FeatureHub::Sdk::FeatureHubRepository.new
+      with_yaml_file("flagValues:\n  tofu: juad\n  chago: 1\n") do |path|
+        FeatureHub::Sdk::LocalYamlStore.new(repository, path)
+      end
+      repository.notify("features", [{ "id" => "1", "key" => "tofu", "version" => 0, "type" => "STRING",
+                                       "value" => "fiona", "l" => false }])
+      expect(repository.value("tofu")).to eq("fiona")
+      expect(repository.feature("chago")).not_to be_exists
+    end
+
+    # feature-store.yaml yaml.store.after_featurehub
+    describe "created once there is a connection" do
+      let(:logger) { instance_double(Logger, debug: nil, warn: nil) }
+      let(:repository) { FeatureHub::Sdk::FeatureHubRepository.new(nil, logger) }
+      let(:listener) { instance_double(FeatureHub::Sdk::RawUpdateFeatureListener, process_updates: nil) }
+
+      def shop(source)
+        repository.notify("features", [{ "id" => "1", "key" => "tofu", "version" => 1, "type" => "STRING",
+                                         "value" => "fiona", "l" => false }], source)
+      end
+
+      def load_yaml
+        with_yaml_file("flagValues:\n  chago: 1\n") { |path| FeatureHub::Sdk::LocalYamlStore.new(repository, path) }
+        sleep(0.01) until repository.settled_revision
+      end
+
+      it "changes nothing if FeatureHub has sent its features, and says so" do
+        shop("polling")
+        repository.register_raw_update_listener(listener)
+        load_yaml
+        expect([repository.value("tofu"), repository.value("chago")]).to eq(["fiona", nil])
+        expect(listener).not_to have_received(:process_updates)
+        expect(logger).to have_received(:warn).with(/local-yaml/)
+      end
+
+      it "is used if FeatureHub only rejected the key, or the features came from a shared store" do
+        repository.notify("failed", nil, "polling")
+        shop("redis-store")
+        load_yaml
+        expect([repository.value("tofu"), repository.value("chago"), repository.ready?]).to eq([nil, 1.0, true])
+      end
+    end
+
     describe "feature state shape" do
       def captured_features(yaml)
         features = nil
@@ -63,12 +124,12 @@ RSpec.describe FeatureHub::Sdk::LocalYamlStore do
         features
       end
 
-      it "sets version to 1, l to false, and a consistent environmentId across features" do
+      it "sets version to 0, l to false, and a consistent environmentId across features" do
         fs = captured_features("flagValues:\n  A: true\n  B: false\n")
         aggregate_failures do
           expect(fs.length).to eq(2)
           fs.each do |f|
-            expect(f["version"]).to eq(1)
+            expect(f["version"]).to eq(0)
             expect(f["l"]).to eq(false)
             expect(f["environmentId"]).to be_a(String).and(match(/\A[0-9a-f-]{36}\z/))
           end
@@ -79,6 +140,32 @@ RSpec.describe FeatureHub::Sdk::LocalYamlStore do
       it "generates a unique id per feature" do
         fs = captured_features("flagValues:\n  A: true\n  B: true\n")
         expect(fs[0]["id"]).not_to eq(fs[1]["id"])
+      end
+
+      # featurehub-sdk-docs specs/feature-store.yaml yaml.store.id_vectors
+      it "gives a key the same id every time" do
+        fs = captured_features("flagValues:\n  my-feature: 1\n  alpha: 1\n  kwong-pastry: 1\n")
+        expect(fs.map { |f| f["id"] }).to eq(%w[fe6e9d24 8ed3f6ad 51a62218])
+      end
+
+      it "loads a key without a value as a string" do
+        fs = captured_features("flagValues:\n  tofu: ~\n")
+        expect(fs[0]).to include("type" => "STRING", "value" => nil)
+      end
+
+      it "loads a map that cannot be JSON without a value, and the other features" do
+        fs = captured_features("flagValues:\n  tofu: {a: .nan}\n  chago: 1\n")
+        expect(fs.map { |f| [f["type"], f["value"]] }).to eq([["JSON", nil], ["NUMBER", 1.0]])
+      end
+
+      it "loads a map that contains itself without a value, and the other features" do
+        fs = captured_features("flagValues:\n  tofu: &tofu {a: *tofu}\n  chago: 1\n")
+        expect(fs.map { |f| [f["type"], f["value"]] }).to eq([["JSON", nil], ["NUMBER", 1.0]])
+      end
+
+      it "loads dates as strings" do
+        fs = captured_features("flagValues:\n  first: 2026-02-14\n  second: 2026-02-14T10:00:00Z\n")
+        expect(fs.map { |f| [f["type"], f["value"]] }).to eq([%w[STRING 2026-02-14], %w[STRING 2026-02-14T10:00:00Z]])
       end
 
       it "sets key from the yaml key" do

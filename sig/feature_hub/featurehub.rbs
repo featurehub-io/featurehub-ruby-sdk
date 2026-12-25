@@ -150,13 +150,46 @@ module FeatureHub
     class LocalYamlStore < RawUpdateFeatureListener
       SOURCE: String
 
-      def initialize: (repository: FeatureHubRepository, ?filename: String?) -> void
+      def initialize: (FeatureHubRepository repository, ?String? path, ?filename: String?, ?logger: untyped) -> void
     end
 
-    class RedisSessionStore < RawUpdateFeatureListener
+    class SharedSessionStore < RawUpdateFeatureListener
+      def connected?: () -> bool
+    end
+
+    class RedisSessionStoreOptions
+      attr_reader prefix: String
+      attr_reader backoff_timeout: Integer
+      attr_reader retry_update_count: Integer
+      attr_reader refresh_timeout: Integer
+      def read_only_refresh_timeout: () -> Numeric
+      attr_reader logger: untyped
+      attr_reader db: Integer
+
+      def initialize: (?Hash[Symbol, untyped]? opts) -> void
+    end
+
+    class RedisSessionStore < SharedSessionStore
       SOURCE: String
 
-      def initialize: (connection_string: String, repository: FeatureHubRepository, ?opts: { namespace: Integer?, prefix: String?, timeout: Integer?, password: String?, logger: untyped }?) -> void
+      def initialize: (untyped connection_or_client, FeatureHubConfig config, ?(RedisSessionStoreOptions | Hash[Symbol, untyped])? opts) -> void
+    end
+
+    class MemcacheSessionStoreOptions
+      attr_reader prefix: String
+      attr_reader backoff_timeout: Integer
+      attr_reader retry_update_count: Integer
+      attr_reader refresh_timeout: Integer
+      def read_only_refresh_timeout: () -> Numeric
+      attr_reader logger: untyped
+
+      def initialize: (?Hash[Symbol, untyped]? opts) -> void
+    end
+
+    class MemcacheSessionStore < SharedSessionStore
+      SOURCE: String
+
+      def initialize: (untyped connection_or_client, FeatureHubConfig config, ?(MemcacheSessionStoreOptions | Hash[Symbol, untyped])? opts) -> void
     end
 
     class PercentageCalculator
@@ -186,11 +219,33 @@ module FeatureHub
       def apply: (strategies: Array[RolloutStrategy], key: String, feature_id: String, context: ClientContext) -> Applied
 
       def notify: (status: String, data: FeatureState, ?source: String) -> void
+
+      def load_for: (String header) { () -> void } -> void
+
+      def loaded_for?: (String header) -> bool
+
+      def context_changed: (String header) -> void
+    end
+
+    class ContextReceiver
+      attr_reader context: String
+
+      def initialize: (FeatureHubRepository repository, String? context) -> void
+
+      def notify: (String status, untyped data, ?String source) -> bool
+
+      def mark_environment_stale: -> bool
+
+      def current?: -> bool
     end
 
     class FeatureHubRepository < InternalFeatureRepository
       @features: Hash[String, FeatureStateHolder]
       @ready: bool
+
+      attr_reader load_count: Integer
+
+      attr_reader connection: Integer
 
       def initialize: (apply_features: nil | ApplyFeatures) -> void
 
@@ -214,6 +269,38 @@ module FeatureHub
       def not_ready!: -> void
 
       def extract_feature_state: -> Array[FeatureState]
+
+      def settled_revision: -> Integer?
+
+      def feature_hub_features: -> Array[FeatureState]?
+
+      def connection_failed?: -> bool
+
+      def environment_stale?: -> bool
+
+      def mark_environment_stale: -> void
+
+      def new_connection: -> void
+
+      def connection_ended: (Integer connection, Symbol event) -> void
+
+      def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
+
+      def replace_features: (Array[FeatureState] features, String source) -> void
+
+      def receiver_for: (String? header) -> ContextReceiver
+
+      def current_context?: (String header) -> bool
+
+      def notify_for: (String header, String status, untyped data, String source, ?change: Integer?, ?connection: Integer?) -> bool
+
+      def change_of: (String header) -> Integer?
+
+      def self.feature?: (untyped feature) -> bool
+
+      def mark_environment_stale_for: (String header, ?change: Integer?) -> bool
+
+      def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
     end
 
     class ClientContext
@@ -240,6 +327,10 @@ module FeatureHub
       def clear: -> ClientContext
 
       def get_attr: (key: String | Symbol, ?default_val: ContextAttributeScalar?) -> Array[ContextAttributeScalar]
+
+      def list?: (key: String | Symbol) -> bool
+
+      def empty_list?: (key: String | Symbol) -> bool
 
       def default_percentage_key: -> String?
 
@@ -285,18 +376,28 @@ module FeatureHub
       def context_change: (new_header: String?) -> void
 
       def close: -> void
+
+      def refresh_if_stale: -> void
+
+      def self.refresh: (untyped edge, ?untyped logger) -> void
     end
 
     class ServerEvalFeatureContext < ClientContext
-      @edge: EdgeService
+      @edge: (EdgeService | ^() -> EdgeService?)?
 
-      def initialize: (repository: InternalFeatureRepository, edge: EdgeService) -> void
+      def initialize: (InternalFeatureRepository repository, (EdgeService | ^() -> EdgeService?)? edge, ?untyped logger, ?one_user: OneUser?) -> void
+    end
+
+    class OneUser
+      def initialize: () -> void
+
+      def check: (String? user_key) -> void
     end
 
     class ClientEvalFeatureContext < ClientContext
-      @edge: EdgeService
+      @edge: (EdgeService | ^() -> EdgeService?)?
 
-      def initialize: (repository: InternalFeatureRepository, edge: EdgeService) -> void
+      def initialize: (InternalFeatureRepository repository, (EdgeService | ^() -> EdgeService?)? edge, ?untyped logger) -> void
     end
 
     class FeatureHubConfig
@@ -305,6 +406,12 @@ module FeatureHub
       attr_reader client_evaluated: bool
 
       def initialize: (edge_url: String, api_keys: Array[String], repository: InternalFeatureRepository) -> void
+
+      def self.read_only: (?String? api_key, ?repository: InternalFeatureRepository?, ?logger: untyped) -> FeatureHubConfig
+
+      def read_only?: -> bool
+
+      def add_read_only_store: (SharedSessionStore store) -> void
 
       def repository: (repository: InternalFeatureRepository?) -> InternalFeatureRepository
 
@@ -315,7 +422,23 @@ module FeatureHub
       # can't figure this out
       # def edge_service_provider:
       #
-      def use_polling_edge_service: (interval: int?) -> void
+      def use_polling_edge_service: (?(Numeric | String)? interval) -> void
+
+      def use_passive_polling_edge_service: (?Numeric? interval) -> void
+
+      def use_streaming_edge_service: -> void
+
+      attr_reader extra_headers: Hash[String, String]
+
+      def extra_headers=: (Hash[untyped, untyped]? headers) -> void
+
+      def connection_failed?: -> bool
+
+      def environment_stale?: -> bool
+
+      def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
+
+      def feature_updater: (?timeout: Numeric) -> FeatureUpdater
 
       def register_interceptor: (interceptor: ValueInterceptor) -> void
 
@@ -329,8 +452,29 @@ module FeatureHub
       def close: -> void
     end
 
-    class PollingEdgeService
+    class PollingEdgeService < EdgeService
+      def initialize: (InternalFeatureRepository repository, Array[String] api_keys, String edge_url, Numeric interval, ?untyped logger, ?headers: Hash[untyped, untyped]) -> void
 
+      def current_context?: (String header) -> bool
+    end
+
+    class PassivePollingEdgeService < PollingEdgeService
+    end
+
+    class FeatureUpdater
+      DEFAULT_TIMEOUT: Integer
+
+      class Result
+        attr_reader outcome: Symbol
+        attr_reader status: Integer?
+        attr_reader retry_after: Integer?
+
+        def success?: -> bool
+      end
+
+      def initialize: (String edge_url, String api_key, ?headers: Hash[untyped, untyped], ?timeout: Numeric, ?logger: untyped) -> void
+
+      def update: (String | Symbol key, ?value: untyped, ?lock: bool?, ?clear: bool) -> Result
     end
 
     class RolloutStrategyCondition
@@ -383,6 +527,8 @@ module FeatureHub
     end
 
     class StrategyMatcher
+      def accepts?: (untyped supplied_value) -> bool
+
       def match: (supplied_value: String, attr: RolloutStrategyAttribute) -> bool
     end
 

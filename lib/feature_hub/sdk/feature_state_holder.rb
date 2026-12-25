@@ -22,12 +22,12 @@ module FeatureHub
 
       def locked?
         fs = feature_state
-        exists?(fs) ? fs["l"] : false
+        fs["l"] || false
       end
 
       def exists?(top_feature = nil)
         fs = top_feature || feature_state
-        !(fs.empty? || fs["l"].nil?)
+        !fs.empty?
       end
 
       def present?
@@ -117,7 +117,7 @@ module FeatureHub
 
       def _set_feature_state(feature_state)
         @internal_feature_state = feature_state || {}
-        found_strategies = feature_state["strategies"] || []
+        found_strategies = @internal_feature_state["strategies"] || []
         @encoded_strategies = found_strategies.map { |s| FeatureHub::Sdk::Impl::RolloutStrategy.new(s) }
       end
 
@@ -143,6 +143,28 @@ module FeatureHub
         end
 
         state["value"]
+      end
+    end
+
+    # A feature as a server-evaluated context sees it: missing, unless the features held are for its attributes
+    class ContextFeatureState < FeatureStateHolder
+      # The block returns what identifies the features held if they are, and otherwise nil
+      def initialize(key, repo, parent_state, ctx, &held)
+        super(key, repo, nil, parent_state, ctx)
+        @held = held
+      end
+
+      def top_feature_state
+        loop do
+          held = @held.call
+          state = @parent_state.feature_state if held
+          # the attributes, and the features, could have changed in between
+          return FeatureStateHolder.new(@key, @repo, state) if held == @held.call
+        end
+      end
+
+      def phantom?
+        !exists?
       end
     end
   end

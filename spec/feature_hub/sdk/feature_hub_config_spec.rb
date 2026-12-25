@@ -1,6 +1,10 @@
 # frozen_string_literal: true
 
+require_relative "../../support/environment"
+
 RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
+  include EnvironmentHelper
+
   it "api keys should be of a consistent type" do
     expect do
       FeatureHub::Sdk::FeatureHubConfig.new("http://localhost", ["abs*123", "123", "xyz"])
@@ -8,6 +12,8 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
   end
 
   describe "no-edge mode" do
+    around { |example| with_env("FEATUREHUB_EDGE_URL" => nil) { example.run } }
+
     it "enters no-edge mode when no url or keys are provided and env vars are absent" do
       config = FeatureHub::Sdk::FeatureHubConfig.new
       aggregate_failures do
@@ -35,6 +41,13 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
     it "init is a no-op and does not raise" do
       config = FeatureHub::Sdk::FeatureHubConfig.new
       expect { config.init }.not_to raise_error
+    end
+
+    it "takes any number of users, as there is no server-evaluated key" do
+      config = FeatureHub::Sdk::FeatureHubConfig.new
+      contexts = [nil, "kwong", "sirilak"].map { |user| config.new_context.user_key(user).build }
+      expect(contexts.last.get_attr(:userkey)).to eq(["sirilak"])
+      expect(contexts.first.user_key("fiona").build.get_attr(:userkey)).to eq(["fiona"])
     end
 
     it "new_context returns a server context backed by a null edge service" do
@@ -219,5 +232,55 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
     expect(edge1).to receive(:close)
     config.new_context
     config.edge_service_provider(->(_x, _y, _z, _l) { edge2 })
+  end
+
+  # feature-store.yaml conformance: read-only-refuses
+  describe ".read_only" do
+    it "takes the key from FEATUREHUB_CLIENT_API_KEY if it is not given one" do
+      config = with_env("FEATUREHUB_CLIENT_API_KEY" => "omuco/isaan/ling*orm") { described_class.read_only }
+      aggregate_failures do
+        expect(config).to be_read_only
+        expect(config.environment_id).to eq("isaan")
+        expect(config.client_evaluated).to be(true)
+      end
+    end
+
+    it "ignores the rest of the environment" do
+      vars = { "FEATUREHUB_EDGE_URL" => "http://kwong.example", "FEATUREHUB_CLIENT_API_KEY" => "omuco/isaan/ling*orm",
+               "FEATUREHUB_SERVER_API_KEY" => "omuco/isaan/chago" }
+      expect(with_env(vars) { described_class.read_only.api_keys }).to eq(["omuco/isaan/ling*orm"])
+    end
+
+    it "needs an API key" do
+      with_env("FEATUREHUB_CLIENT_API_KEY" => nil) do
+        expect { described_class.read_only }.to raise_error(ArgumentError, /needs an API key/)
+        expect { described_class.read_only(" ") }.to raise_error(ArgumentError, /needs an API key/)
+      end
+    end
+
+    it "refuses a server-evaluated key" do
+      expect { described_class.read_only("omuco/isaan/ling") }.to raise_error(ArgumentError, /client-evaluated/)
+    end
+
+    it "needs a key with an environment id" do
+      ["ling*orm", "/ling*orm", "omuco//ling*orm", "omuco/ /ling*orm"].each do |key|
+        expect { described_class.read_only(key) }.to raise_error(ArgumentError, /environment id/)
+      end
+      expect(described_class.read_only("isaan/ling*orm").environment_id).to eq("isaan")
+    end
+
+    it "needs a shared store" do
+      config = described_class.read_only("omuco/isaan/ling*orm")
+      expect { config.init }.to raise_error(ArgumentError, /needs a RedisSessionStore or MemcacheSessionStore/)
+      expect { config.new_context }.to raise_error(ArgumentError, /needs a RedisSessionStore or MemcacheSessionStore/)
+    end
+
+    it "is not chosen by leaving out the host" do
+      with_env("FEATUREHUB_EDGE_URL" => nil) do
+        config = described_class.new(nil, ["omuco/isaan/ling*orm"])
+        expect(config).not_to be_read_only
+        expect(config.api_keys).to eq([])
+      end
+    end
   end
 end

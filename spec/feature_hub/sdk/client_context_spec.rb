@@ -132,10 +132,26 @@ RSpec.describe FeatureHub::Sdk::ClientContext do
       expect(@ctx.get_attr(:flavour)).to eq([])
     end
 
-    it "removes the key when passed an empty array" do
+    it "has the key, without values, when passed an empty array" do
       @ctx.attribute_value("flavour", "cumberlands")
       @ctx.attribute_value("flavour", [])
-      expect(@ctx.get_attr(:flavour)).to eq([])
+      expect([@ctx.get_attr(:flavour), @ctx.attribute?(:flavour)]).to eq([[], true])
+    end
+
+    # rollout-strategies.yaml algorithm.attributes_match
+    %w[DATE DATETIME].each do |type|
+      it "is not given the current time for a #{type} it has without values, but is for one it lacks" do
+        strategy = { "id" => "1", "value" => "chago",
+                     "attributes" => [{ "conditional" => "GREATER", "fieldName" => "anniversary", "type" => type,
+                                        "values" => ["2000-01-01#{"T00:00:00Z" if type == "DATETIME"}"] }] }
+        repo = FeatureHub::Sdk::FeatureHubRepository.new
+        repo.notify("features", [{ "id" => "1", "key" => "shop", "version" => 1, "type" => "STRING",
+                                   "value" => "uni", "strategies" => [strategy] }])
+        context = FeatureHub::Sdk::ClientContext.new(repo)
+        expect(context.string("shop")).to eq("chago")
+        expect(context.attribute_value("anniversary", []).string("shop")).to eq("uni")
+        expect(context.attribute_value("anniversary", nil).string("shop")).to eq("chago")
+      end
     end
 
     it "treats nil the same as empty — does not set the key if it was never set" do

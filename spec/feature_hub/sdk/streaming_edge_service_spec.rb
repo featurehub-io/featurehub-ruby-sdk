@@ -31,14 +31,51 @@ RSpec.describe FeatureHub::Sdk::StreamingEdgeService do
     expect(streaming.active).to eq(true)
   end
 
-  it "should stop polling on a 404" do
-    expect(repo).to receive(:notify).with("failure", nil, "streaming")
-    expect(sse).to receive(:on_event)
-    expect(sse).to receive(:close)
-    error = SSE::Errors::HTTPStatusError.new(404, "some message")
-    expect(sse).to receive(:on_error).and_yield(error)
-
+  def receive_events(*events)
+    allow(sse).to receive(:on_error)
+    allow(sse).to receive(:on_event) do |&block|
+      # as the client gives them, with a symbol for the type
+      events.each { |type, data| block.call(SSE::StreamEvent.new(type, data, "1")) }
+    end
     streaming.poll
-    # expect(streaming.active).to eq(false)
+  end
+
+  [400, 401, 403, 404, 429].each do |status|
+    it "should stop for good on a #{status}" do
+      expect(repo).to receive(:notify).with("failure", nil, "streaming")
+      expect(sse).to receive(:on_event)
+      expect(sse).to receive(:close)
+      error = SSE::Errors::HTTPStatusError.new(status, "some message")
+      expect(sse).to receive(:on_error).and_yield(error)
+
+      streaming.poll
+      streaming.poll
+      expect(streaming.active).to eq(false)
+      expect(streaming.stopped).to eq(true)
+    end
+  end
+
+  %w[true false null].each do |value|
+    it "should stop when the environment is stale, with #{value}" do
+      expect(repo).to receive(:mark_environment_stale)
+      expect(sse).to receive(:close)
+      receive_events([:config, "{\"edge.stale\": #{value}}"])
+      streaming.poll
+      expect(streaming.active).to eq(false)
+      expect(streaming.stopped).to eq(true)
+    end
+  end
+
+  it "should stop on a failure event" do
+    expect(repo).to receive(:notify).with("failure", nil, "streaming")
+    expect(sse).to receive(:close)
+    receive_events([:failure, '{"status": "failed"}'])
+    expect(streaming.stopped).to eq(true)
+  end
+
+  it "should carry on after other config, an acknowledgement or a goodbye" do
+    receive_events([:config, "{}"], [:config, '"fwend"'], [:ack, '"❤️"'], [:ack, "not json"], [:bye, "{}"])
+    expect(streaming.active).to eq(true)
+    expect(streaming.stopped).to eq(false)
   end
 end

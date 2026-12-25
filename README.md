@@ -20,7 +20,7 @@ require 'featurehub-sdk'
 
 ## Options to get feature updates
 
-There are 2 ways to request feature updates via this SDK:
+There are 3 ways to request feature updates via this SDK:
 
 - **SSE (Server Sent Events) realtime updates**
 
@@ -28,9 +28,13 @@ There are 2 ways to request feature updates via this SDK:
 
 - **Polling client (GET request)**
 
-  Requests updates at a configurable interval (0 = once only). Useful for short-lived processes such as CLI tools or batch jobs.
+  Requests updates at a configurable interval (0 = once only). Useful for short-lived processes such as CLI tools or batch jobs. A server-evaluated API key needs polling, active or passive.
 
-Both options use `concurrent-ruby` to keep the connection open and update state in the background.
+- **Passive polling client (GET request)**
+
+  Requests updates when it starts (`config.init`, or building the first context), and after that only when a feature is asked for and the interval has passed since the last request. Useful for applications that are often idle, or where background threads are a problem.
+
+Streaming and active polling run in the background. With passive polling, the call that asks for the feature waits for the request.
 
 ## Quick start
 
@@ -45,7 +49,7 @@ default/71ed3c04-122b-4312-9ea8-06b2b8d6ceac/fsTmCrcZZoGyl56kPHxfKAkbHrJ7xZMKO3d
 There are two key types — Server Evaluated and Client Evaluated. More detail [here](https://docs.featurehub.io/#_client_and_server_api_keys).
 
 - **Client Evaluated** keys (contain `*`) send full rollout strategy data to the SDK and evaluate strategies locally, per request. Intended for secure server-side environments such as microservices.
-- **Server Evaluated** keys evaluate on the server side. Suitable for insecure clients or environments where you evaluate one user per connection.
+- **Server Evaluated** keys evaluate on the server side. Suitable for insecure clients, or a process that acts for a single user. **A server-evaluated key is for one user, one config and one context: never, ever more.** A server that handles many users needs a client-evaluated key.
 
 ### 2. Create FeatureHub config
 
@@ -79,12 +83,81 @@ class App < Sinatra::Base
 end
 ```
 
-To use the polling client instead of SSE:
+To use the polling client instead of SSE, choose it before calling `init`:
 
 ```ruby
+config = FeatureHub::Sdk::FeatureHubConfig.new(
+  ENV.fetch("FEATUREHUB_EDGE_URL"),
+  [ENV.fetch("FEATUREHUB_CLIENT_API_KEY")]
+)
 config.use_polling_edge_service(30)
-# OR — reads FEATUREHUB_POLL_INTERVAL env var, defaults to 30 seconds
+config.init
+```
+
+If the config is already connected, it keeps that connection until you call `config.force_new_edge_service.poll`.
+
+```ruby
+# OR — reads FEATUREHUB_CONNECT_INTERVAL env var, defaults to 30 seconds
 config.use_polling_edge_service
+```
+
+To poll only when a feature is asked for, at most every 30 seconds (it has to be 0 or at least 5), again before `init`:
+
+```ruby
+config.use_passive_polling_edge_service(30)
+```
+
+`init` and building a context make a request too, if there has not been one yet or the interval has passed. Otherwise only features asked for through a context, `config.feature` or `config.value` cause a request, not those from `config.repository` or a feature you have kept. If FeatureHub is slow, the call waits for up to `FEATUREHUB_POLLING_REQ_TIMEOUT`; if the request fails, the features stay as they were until the interval has passed again.
+
+`config.use_streaming_edge_service`, also before `init`, streams, whatever the environment variables say.
+
+#### Environment variables
+
+These apply where the code does not say otherwise. A duration is a number and a unit (`ms`, `s`, `m` or `h`), such as `30s`, `500ms` or `1.5m`.
+
+| Variable | Meaning |
+|---|---|
+| `FEATUREHUB_EDGE_URL` | The Edge URL |
+| `FEATUREHUB_CLIENT_API_KEY` | A client-evaluated API key |
+| `FEATUREHUB_SERVER_API_KEY` | A server-evaluated API key, used if there is no client-evaluated one |
+| `FEATUREHUB_CONNECT_TYPE` | `streaming`, `active` (polling) or `passive` (polling). Without it, the SDK polls if there is an interval, and otherwise streams |
+| `FEATUREHUB_CONNECT_INTERVAL` | The polling interval: `0` to poll once, or at least `5s`. `active` and `passive` need it |
+| `FEATUREHUB_POLLING_REQ_TIMEOUT` | How long a poll may take. Default `12s` |
+| `FEATUREHUB_SSE_CONNECT_TIMEOUT` | How long connecting a stream may take. Default `10s` |
+| `FEATUREHUB_SSE_READ_TIMEOUT` | How long a stream may be silent before it is reconnected. Default `5m`; if you set it, use more than that |
+| `FEATUREHUB_SSE_INITIAL_RETRY_DELAY` | The wait before a stream is first reconnected. Default `1s` |
+| `FEATUREHUB_SSE_MAX_RETRY_DELAY` | The longest wait. Default `30s` |
+| `FEATUREHUB_SSE_BACKOFF_MULTIPLIER` | How much the wait grows after each failure. Default `2` |
+
+A `FEATUREHUB_CONNECT_TYPE` or `FEATUREHUB_CONNECT_INTERVAL` that is not valid raises an `ArgumentError` when the config connects. The others are logged and ignored.
+
+`FEATUREHUB_POLL_INTERVAL`, `FEATUREHUB_POLLING_INTERVAL` (both in seconds, without a unit) and `FEATUREHUB_POLL_HTTP_TIMEOUT` still work, but are deprecated. The intervals are ignored if either `FEATUREHUB_CONNECT_` variable is set.
+
+#### Extra headers
+
+To send headers of your own with every request to FeatureHub, such as for an API gateway, set them before `init`:
+
+```ruby
+config.extra_headers = { "X-Gateway-Key" => ENV.fetch("GATEWAY_KEY") }
+```
+
+`x-featurehub`, `If-None-Match` and `Last-Event-ID` belong to the SDK, and are left out.
+
+#### Your own edge service
+
+To get features some other way, give the config something that creates a subclass of `FeatureHub::Sdk::EdgeService`. It overrides `poll` and `close`, and gives what it receives to `repository.notify`.
+
+With a server-evaluated key it also overrides `context_change(header)`, which is called when a context is built. **Use `repository.receiver_for(header)` there, not `repository.notify`**, with a new receiver for each request or connection. A receiver ignores everything once the user's attributes have changed, so features that arrive late are never taken for those of the new ones:
+
+```ruby
+class MyEdgeService < FeatureHub::Sdk::EdgeService
+  def context_change(header)
+    receiver = repository.receiver_for(header)
+    receiver.notify("features", fetch_features(header), "my-edge")
+  end
+end
+
+config.edge_service_provider(->(*args) { MyEdgeService.new(*args) })
 ```
 
 ### 3. Check readiness and request feature state
@@ -111,7 +184,7 @@ end
 
 ### With a context (rollout strategies)
 
-Build a context with the attributes you want to use for strategy evaluation, then call `build` to push them to the server (server-evaluated keys) or trigger a poll (client-evaluated keys):
+Build a context with the attributes you want to use for strategy evaluation, then call `build` to push them to the server (server-evaluated keys, which need polling: with streaming, `build` raises an `ArgumentError`) or trigger a poll (client-evaluated keys):
 
 ```ruby
 ctx = config.new_context
@@ -126,6 +199,12 @@ if ctx.feature("FEATURE_TITLE_TO_UPPERCASE").flag
   # ...
 end
 ```
+
+> **With a server-evaluated key, use one user, one config and one context: never, ever more.** A server that handles many users, as most web applications do, needs a client-evaluated key.
+
+That user's attributes may change: set them and call `build` again, which waits for the new features, for up to `FEATUREHUB_POLLING_REQ_TIMEOUT` (12 seconds by default). Features that arrive later are still used. If the attributes change again while `build` is waiting, it waits for the newest ones' features. Until they arrive, or if the request fails, features read through the context are not set (`set?` is false, and values are `nil`) and `config.repository.ready?` is false.
+
+The first context you build says who the user is. Building one with another user key raises an `ArgumentError`, and the context goes back to what it was. **Having no user key counts as another user**, so give the user key the first time you call `build`. If someone signs in, signs out, or another user takes over, close the config and create a new one.
 
 #### Well-known context attributes
 
@@ -227,6 +306,8 @@ FEATUREHUB_SUBMIT_COLOR_BUTTON=green
 config.repository.register_interceptor(FeatureHub::Sdk::EnvironmentInterceptor.new)
 ```
 
+The value is converted to the feature's type. For a boolean, `true` (in any case) is true and anything else is false. A value that is not a number does not override a number.
+
 ### Local YAML interceptor
 
 Override features from a YAML file. Useful during development or testing:
@@ -263,6 +344,8 @@ config.repository.register_interceptor(
 
 Supported options: `:filename`, `:watch` (default: `false`), `:watch_interval` (seconds, default: `5`), `:logger`.
 
+A value is converted to the feature's type, so `"true"` overrides a boolean, `42` a string (as `"42"`), and a map or list a JSON feature (as JSON text). A value that cannot be converted, such as `hello` for a number, does not override the feature. Neither do values for features that do not exist, or that are locked.
+
 ## Offline / local-only mode with LocalYamlStore
 
 `LocalYamlStore` loads features from a YAML file directly into the repository, with no Edge connection required. It uses the same file format as `LocalYamlValueInterceptor`. This is useful for tests, CI environments, or services that manage their own feature state.
@@ -291,38 +374,38 @@ repository.feature("MY_FLAG").flag        # => true
 repository.value("SUBMIT_COLOR_BUTTON")   # => "green"
 ```
 
-The file path defaults to `featurehub-overrides.yaml` or the `FEATUREHUB_LOCAL_YAML` environment variable. Complex values (hashes, arrays) are serialised to a JSON string and stored as a `JSON` feature type.
+The file path defaults to the `FEATUREHUB_LOCAL_YAML` environment variable, or `featurehub-features.yaml`. Complex values (hashes, arrays) are serialised to a JSON string and stored as a `JSON` feature type. Pass `logger:` to be told why a file could not be read.
+
+If you also connect to FeatureHub, its features replace those from the file when they arrive. A `LocalYamlStore` created after that is ignored, with a warning in the log. To override FeatureHub's features, use `LocalYamlValueInterceptor`.
 
 ## Caching feature state in Redis
 
-`RedisSessionStore` persists feature values from a `FeatureHubRepository` to Redis. On startup it replays cached features into the repository, then listens for live updates and writes newer versions back. A background timer periodically re-reads a SHA key so that updates published by other processes are picked up automatically.
+`RedisSessionStore` shares one copy of an environment's features between processes in Redis. When it is created it loads any stored features into the repository, so they are available before FeatureHub answers. It then follows live updates and writes the changes back, including features that have been removed. A background timer picks up what other processes have written.
 
-> **Warning:** Do not use `RedisSessionStore` with server-evaluated features. Each server-evaluated context resolves to different values; sharing a single Redis key across processes will cause them to overwrite each other's state.
+It needs a client-evaluated API key. Server-evaluated features belong to one context, so they must not be shared: with a server-evaluated key, several API keys, or none, the store logs an error and does not attach, and the SDK carries on without it. `store.connected?` tells you whether it attached.
 
-Multi-process writes are safe: the store uses SHA256-based change detection and Redis `WATCH`/`MULTI`/`EXEC` to atomically update both keys and prevent races between concurrent writers.
-
-Pass a `FeatureHubConfig` as the second argument — the store reads `repository` and `environment_id` from it and registers itself as a raw update listener automatically.
+Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
 
 ```ruby
 # Requires the 'redis' gem: gem 'redis', '~> 5'
 store = FeatureHub::Sdk::RedisSessionStore.new(
   "redis://localhost:6379",
-  config,                       # FeatureHubConfig — NOT config.repository
+  config,                         # FeatureHubConfig, NOT config.repository
   {
-    prefix:             "myapp", # Redis key prefix (default: "featurehub")
-    db:                 0,       # Redis DB index (default: 0)
-    refresh_timeout:    300,     # Seconds between periodic SHA checks (default: 300)
-    backoff_timeout:    500,     # Milliseconds to wait between WATCH retries (default: 500)
-    retry_update_count: 10,      # Maximum WATCH retry attempts per write (default: 10)
+    prefix:             "myapp",  # Redis key prefix (default: "featurehub")
+    db:                 0,        # Redis DB index (default: 0)
+    refresh_timeout:    300,      # Seconds between checks for other processes' writes (default: 300)
+    backoff_timeout:    500,      # Milliseconds to wait before retrying a write (default: 500)
+    retry_update_count: 10,       # Maximum attempts per write (default: 10)
     logger:             my_logger # Optional logger
   }
 )
 
-# Shut down cleanly
+# Shut down cleanly (config.close does this too)
 store.close
 ```
 
-You can also pass an existing Redis client instead of a connection string (e.g. a RedisCluster client or a pre-configured `Redis` instance):
+You can also pass an existing `Redis` client instead of a connection string. The store does not close a client it was given:
 
 ```ruby
 redis = Redis.new(url: "redis://localhost:6379", db: 1)
@@ -336,46 +419,72 @@ opts = FeatureHub::Sdk::RedisSessionStoreOptions.new(prefix: "myapp", db: 2)
 store = FeatureHub::Sdk::RedisSessionStore.new("redis://localhost:6379", config, opts)
 ```
 
-Redis keys used:
+Redis keys used, always written together in a `WATCH`/`MULTI`/`EXEC` transaction, so concurrent writers merge their changes rather than overwrite each other's:
 - `{prefix}_{environment_id}` — JSON-encoded array of all feature states
 - `{prefix}_{environment_id}_sha` — SHA256 fingerprint used for cross-process change detection
 
+- Redis Cluster is not supported, as it may keep the two keys on different nodes.
+- In a web server that forks, create the store in the post-fork hook: a refresh timer started before the fork does not run in the workers.
+
 ## Caching feature state in Memcache
 
-`MemcacheSessionStore` persists feature values from a `FeatureHubRepository` to Memcache. On startup it reads any previously saved features from Memcache and replays them into the repository, then listens for live updates and writes newer versions back. A background timer periodically re-reads a SHA key so that updates published by other processes are picked up automatically.
+`MemcacheSessionStore` shares one copy of an environment's features between processes in Memcache. When it is created it loads any stored features into the repository, so they are available before FeatureHub answers. It then follows live updates and writes the changes back, including features that have been removed. A background timer picks up what other processes have written.
 
-> **Warning:** Do not use `MemcacheSessionStore` with server-evaluated features. Each server-evaluated context resolves to different values; sharing a single Memcache key across processes will cause them to overwrite each other's state.
+It needs a client-evaluated API key. Server-evaluated features belong to one context, so they must not be shared: with a server-evaluated key, several API keys, or none, the store logs an error and does not attach, and the SDK carries on without it. `store.connected?` tells you whether it attached.
 
-Multi-process writes are safe: the store uses SHA256-based change detection and Dalli's compare-and-set (`cas`) to prevent races between concurrent writers.
+Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
 
 ```ruby
-# Requires the 'dalli' gem: gem 'dalli', '~> 5'
+# Requires the 'dalli' gem, version 4 or 5: gem 'dalli', '~> 5'
 store = FeatureHub::Sdk::MemcacheSessionStore.new(
   "localhost:11211",
-  config,
+  config,                         # FeatureHubConfig, NOT config.repository
   {
     prefix:             "myapp",  # Key prefix (default: "featurehub")
-    refresh_timeout:    300,      # Seconds between periodic SHA checks (default: 300)
-    backoff_timeout:    500,      # Milliseconds to wait between CAS retries (default: 500)
-    retry_update_count: 10,       # Maximum CAS retry attempts per write (default: 10)
-    logger:             my_logger # Optional logger (default: SDK default logger)
+    refresh_timeout:    300,      # Seconds between checks for other processes' writes (default: 300)
+    backoff_timeout:    500,      # Milliseconds to wait before retrying a write (default: 500)
+    retry_update_count: 10,       # Maximum attempts per write (default: 10)
+    logger:             my_logger # Optional logger
   }
 )
 
-# Shut down cleanly
+# Shut down cleanly (config.close does this too)
 store.close
 ```
 
-You can also pass an existing `Dalli::Client` instead of a connection string:
+You can also pass an existing `Dalli::Client` instead of a connection string. The store does not close a client it was given:
 
 ```ruby
 dalli = Dalli::Client.new("localhost:11211", serializer: JSON)
 store = FeatureHub::Sdk::MemcacheSessionStore.new(dalli, config)
 ```
 
-Memcache keys used:
-- `{prefix}_{environment_id}` — JSON-encoded array of all feature states
-- `{prefix}_{environment_id}_sha` — SHA256 fingerprint used for cross-process change detection
+The features are one item, `{prefix}_{environment_id}_features`: an uncompressed JSON array of all feature states that never expires. Every write is a compare-and-set of the whole item, so concurrent writers merge their changes rather than overwrite each other's, and an evicted item is written again in full by the next change.
+
+- Memcache limits an item to 1 MB by default. If your features are larger, the store logs an error and does not write them. To raise the limit, set both memcached's `-I` option and Dalli's `value_max_bytes`.
+- In a web server that forks, create the store in the post-fork hook: a refresh timer started before the fork does not run in the workers.
+
+## Read-only mode
+
+A process can get its features from Redis or Memcache alone, with no connection to FeatureHub. This suits processes that are short-lived or one of many, that cannot reach FeatureHub, or whose store credentials only allow reading:
+
+```ruby
+config = FeatureHub::Sdk::FeatureHubConfig.read_only("default/environment-id/key*secret")
+store = FeatureHub::Sdk::RedisSessionStore.new("redis://localhost:6379", config, { refresh_timeout: 10 })
+config.init
+
+config.new_context.user_key("user-123").build.feature("MY_FLAG").boolean
+```
+
+**Something else has to keep the store up to date:** at least one process that connects to FeatureHub and has the same kind of store, without read-only mode, for the same environment, with the same `prefix` and the same Redis or Memcache.
+
+- The API key has to be client-evaluated. It names the environment, and is not sent anywhere. If you leave it out, `FEATUREHUB_CLIENT_API_KEY` is used. `FEATUREHUB_EDGE_URL` and the polling settings are ignored.
+- The store is read when it is created, and then every `refresh_timeout` seconds: 5 by default in this mode, not 300.
+- The store is never written to. Redis credentials need only `GET` and `MGET`, and what your client needs to connect.
+- `config.repository.ready?` is false until features have been read. If there are none yet, or the store is out of reach, it keeps looking. Once ready, it keeps the features it has if the store fails or is emptied.
+- With a `LocalYamlStore` as well, the features from Redis or Memcache replace those from the file once they have been read. A `LocalYamlStore` created after that is ignored. To override them locally, use `LocalYamlValueInterceptor`.
+- As there is no other source of features, a mistake raises an `ArgumentError` rather than being logged: no API key, one without an environment id, a server-evaluated key, no store, or a `refresh_timeout` that is not more than 0.
+- In a web server that forks, create the config and the store in the post-fork hook.
 
 ## Custom raw update listeners
 
@@ -403,12 +512,32 @@ Callbacks are dispatched asynchronously via `Concurrent::Future`. The `source` p
 
 All listeners are closed automatically when `config.close` or `repository.close` is called.
 
-## Using inside popular web servers
+## Changing features
 
-Most popular web servers fork processes to handle traffic. Forking kills the Edge connection but preserves the cached repository. Call `force_new_edge_service` in your framework's post-fork hook to restart the connection:
+For tests and tools, a feature's value or lock can be changed in FeatureHub. The API key's service account needs permission to change the value, lock or unlock:
 
 ```ruby
-config.force_new_edge_service
+updater = config.feature_updater # or FeatureHub::Sdk::FeatureUpdater.new(edge_url, api_key)
+
+updater.update("BANNER_TEXT", value: "Summer sale")
+updater.update("CHECKOUT_OPTIONS", value: { "gift_wrap" => true }) # a JSON feature
+updater.update("BANNER_TEXT", value: "Winter sale", lock: false)   # unlock it and change it
+updater.update("BANNER_TEXT", lock: true)
+result = updater.update("BANNER_TEXT", clear: true)                # leave it without a value
+
+result.success? # true if it was changed, or was like that already
+result.outcome  # :applied, :unchanged, :invalid, :forbidden, :not_found, :not_possible, :unavailable or :failed
+result.status   # the HTTP status, nil if there was no response
+```
+
+A failure is not raised or tried again. If the outcome is `:unavailable`, `result.retry_after` can say how many seconds to wait. The change does not appear in this process at once: it arrives as any other update does.
+
+## Using inside popular web servers
+
+Most popular web servers fork processes to handle traffic. Forking kills the Edge connection but preserves the cached repository. Call `force_new_edge_service.poll` in your framework's post-fork hook to create a new connection and start it:
+
+```ruby
+config.force_new_edge_service.poll
 ```
 
 #### Passenger
@@ -418,7 +547,7 @@ In `config.ru`:
 ```ruby
 if defined?(PhusionPassenger)
   PhusionPassenger.on_event(:starting_worker_process) do |forked|
-    App.settings.fh_config.force_new_edge_service if forked
+    App.settings.fh_config.force_new_edge_service.poll if forked
   end
 end
 ```
@@ -427,7 +556,7 @@ end
 
 ```ruby
 on_worker_boot do
-  App.settings.fh_config.force_new_edge_service
+  App.settings.fh_config.force_new_edge_service.poll
 end
 ```
 
@@ -435,7 +564,7 @@ end
 
 ```ruby
 after_fork do |_server, _worker|
-  App.settings.fh_config.force_new_edge_service
+  App.settings.fh_config.force_new_edge_service.poll
 end
 ```
 
@@ -443,7 +572,7 @@ end
 
 ```ruby
 Spring.after_fork do
-  App.settings.fh_config.force_new_edge_service
+  App.settings.fh_config.force_new_edge_service.poll
 end
 ```
 
@@ -469,6 +598,19 @@ It is recommended to include the repository's ready state in your health/readine
 ```ruby
 config.repository.ready?
 ```
+
+There are two reasons why FeatureHub will send no more updates. The features the repository has can still be used:
+
+```ruby
+config.connection_failed?  # FeatureHub rejected the connection, such as for an invalid API key
+config.environment_stale?  # FeatureHub will not update this environment's features again
+
+config.add_connection_listener do |event| # :connection_failed or :environment_stale
+  Rails.logger.error("no more feature updates: #{event}")
+end
+```
+
+A listener is called once for each, or at once if it has already happened. `config.force_new_edge_service.poll` starts again with a new connection.
 
 ## Examples
 

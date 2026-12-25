@@ -2,7 +2,8 @@
 
 source "https://rubygems.org"
 
-ruby "3.3.11"
+# the image has whichever 3.3 is the latest
+ruby "~> 3.3.10"
 
 # 5 prevents us using ruby 3.2 which while EOL is still in our build
 gem "dalli", "~> 4"

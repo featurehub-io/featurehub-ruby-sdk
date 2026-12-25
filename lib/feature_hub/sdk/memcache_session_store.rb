@@ -1,8 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
-require "concurrent-ruby"
-require_relative "session_store_helpers"
+require_relative "shared_session_store"
 
 module FeatureHub
   module Sdk
@@ -15,206 +14,85 @@ module FeatureHub
         @prefix = opts[:prefix] || "featurehub"
         @backoff_timeout = opts[:backoff_timeout] || 500
         @retry_update_count = opts[:retry_update_count] || 10
-        @refresh_timeout = opts[:refresh_timeout] || 300
+        @given_refresh_timeout = opts[:refresh_timeout]
+        @refresh_timeout = @given_refresh_timeout || 300
         @logger = opts[:logger]
+      end
+
+      # In read-only mode this is how long a change takes to arrive, so the default is shorter
+      def read_only_refresh_timeout
+        @given_refresh_timeout || 5
       end
     end
 
-    # Persists feature values from a FeatureHubRepository in Memcache so they survive
-    # process restarts and are shared across multiple processes.
+    # Shares one copy of an environment's features between processes in Memcache: each starts with the stored
+    # features, and picks up what the others write even if its own connection to FeatureHub fails.
     #
-    # Uses SHA256-based change detection and compare-and-set for multi-process safety.
+    # The features are one item, "<prefix>_<environment id>_features": a JSON array of FeatureStates, stored as plain
+    # bytes so SDKs in other languages can share it. Memcache cannot change two items together, and may evict either
+    # of them, so unlike the Redis store there is no separate SHA item. Every write is a compare-and-set of the whole
+    # item. The format is specified in featurehub-sdk-docs specs/feature-store.yaml, memcache_store.
     #
-    # WARNING: Do not use with server-evaluated features. Each server-evaluated context
-    # sends different resolved values; storing them in a shared Memcache key will cause
-    # processes to overwrite each other's feature states.
-    #
-    # On initialization the store reads any previously saved features from Memcache and
-    # replays them into the repository. A periodic timer re-reads the SHA key so that
-    # updates published by other processes are picked up automatically.
-    class MemcacheSessionStore < RawUpdateFeatureListener
-      include SessionStoreHelpers
-
+    # It only attaches with a client-evaluated API key: server-evaluated features belong to one context, so they
+    # must not be shared.
+    class MemcacheSessionStore < SharedSessionStore
       SOURCE = "memcache-store"
+      CLIENT_GEM = "dalli"
+
+      # Memcache's own rule: 1 to 250 bytes, without whitespace or control characters
+      VALID_KEY = /\A[\x21-\x7e]{1,250}\z/
+      NEVER_EXPIRE = 0
+      # No serializer and no compression, whatever the client's defaults, so that any language can read the item
+      PLAIN = { raw: true, compress: false }.freeze
+
+      private_constant :VALID_KEY, :NEVER_EXPIRE, :PLAIN
 
       # @param connection_or_client [String, Dalli::Client] Memcache connection string or existing client
-      # @param config [FeatureHubConfig] SDK config (provides repository and environment_id)
+      # @param config [FeatureHubConfig] SDK config (provides repository, API key and environment_id)
       # @param opts [MemcacheSessionStoreOptions, Hash, nil] optional configuration
       def initialize(connection_or_client, config, opts = nil)
-        super()
-
-        options = opts.is_a?(MemcacheSessionStoreOptions) ? opts : MemcacheSessionStoreOptions.new(opts)
-
-        @repository = config.repository
-        @environment_id = config.environment_id
-        @prefix = options.prefix
-        @backoff_timeout = options.backoff_timeout
-        @retry_update_count = options.retry_update_count
-        @refresh_timeout = options.refresh_timeout
-        @internal_sha = nil
-        @mutex = Mutex.new
-        @task = nil
-        @logger = options.logger
-
-        return unless dalli_available?
-
-        @dalli = if connection_or_client.is_a?(String)
-                   Dalli::Client.new(connection_or_client, serializer: JSON)
-                 else
-                   connection_or_client
-                 end
-
-        @logger&.debug("[featurehubsdk] started memcache store")
-        Concurrent::Future.execute { load_from_memcache }
-        start_timer
-      end
-
-      def process_updates(features, source)
-        return if source == SOURCE || !dalli_available?
-
-        incoming_sha = calculate_sha(features)
-        return if incoming_sha == @dalli.get(sha_key)
-
-        perform_store_with_retry do |memcache_features|
-          has_newer = features.any? do |f|
-            existing = memcache_features.find { |mf| mf["id"] == f["id"] }
-            existing.nil? || version_of(f) > version_of(existing)
-          end
-          has_newer ? merge_features(memcache_features, features) : nil
-        end
-      end
-
-      def process_update(feature, source)
-        return if source == SOURCE || !dalli_available?
-
-        perform_store_with_retry do |memcache_features|
-          existing = memcache_features.find { |f| f["id"] == feature["id"] }
-          next nil if existing && version_of(existing) >= version_of(feature)
-
-          merge_features(memcache_features, [feature])
-        end
-      end
-
-      def delete_feature(feature, source)
-        return if source == SOURCE || !dalli_available? || !feature["id"]
-
-        perform_store_with_retry do |memcache_features|
-          updated = memcache_features.reject { |f| f["id"] == feature["id"] }
-          updated.length < memcache_features.length ? updated : nil
-        end
-      end
-
-      def close
-        return if @task.nil?
-
-        @task.shutdown
-        @task = nil
+        super(connection_or_client, config,
+              opts.is_a?(MemcacheSessionStoreOptions) ? opts : MemcacheSessionStoreOptions.new(opts))
       end
 
       private
 
-      def dalli_available?
-        @dalli_available ||= begin
-          require "dalli"
-          true
-        rescue LoadError
-          false
-        end
+      def open_client(connection, _options)
+        Dalli::Client.new(connection, serializer: JSON)
       end
 
-      def load_from_memcache
-        sha = @dalli.get(sha_key)
-        @mutex.synchronize { @internal_sha = sha }
-
-        features = read_features_from_memcache
-        return if features.empty?
-
-        @logger&.debug("[featurehubsdk] loading #{features.size} feature(s) from memcache")
-        @repository.notify("features", features, SOURCE)
+      def item_key
+        "#{base_key}_features"
       end
 
-      def start_timer
-        @task = Concurrent::TimerTask.new(execution_interval: @refresh_timeout, run_now: false) do
-          check_for_updates
-        end
-        @task.execute
+      def key_problem
+        "#{item_key.inspect} is not a valid memcache key" unless VALID_KEY.match?(item_key)
       end
 
-      def check_for_updates
-        return unless dalli_available?
-
-        current_sha = @dalli.get(sha_key)
-        stored_sha = @mutex.synchronize { @internal_sha }
-        return if current_sha == stored_sha
-
-        features = read_features_from_memcache
-        @logger&.debug("[featurehubsdk] detected memcache change, reloading #{features.size} feature(s)")
-        @repository.notify("features", features, SOURCE)
-        @mutex.synchronize { @internal_sha = current_sha }
+      def permanent?(error)
+        error.is_a?(Dalli::ValueOverMaxSize)
       end
 
-      # Computes what to write by yielding the current memcache features to the block.
-      # The block returns the new features array to store, or nil to abort.
-      # Uses compare-and-set with retry to handle multi-process contention.
-      def perform_store_with_retry
-        attempt = 0
-        while attempt < @retry_update_count
-          memcache_features = read_features_from_memcache
-          new_features = yield(memcache_features)
-          return if new_features.nil?
+      def read_changes
+        features = parse(@client.get_cas(item_key).first)
+        return if features.nil?
 
-          new_sha = calculate_sha(new_features)
-          current_internal = @mutex.synchronize { @internal_sha }
-          return if new_sha == current_internal
-
-          current_sha = @dalli.get(sha_key)
-
-          if current_sha != current_internal
-            # Another process updated memcache — reload and recheck on next attempt
-            sleep(@backoff_timeout / 1000.0) unless attempt == @retry_update_count - 1
-            attempt += 1
-            next
-          end
-
-          stored = attempt_atomic_write(current_sha, new_sha, current_internal)
-
-          if stored
-            @dalli.set(features_key, new_features.to_json)
-            @mutex.synchronize { @internal_sha = new_sha }
-            return
-          end
-
-          sleep(@backoff_timeout / 1000.0) unless attempt == @retry_update_count - 1
-          attempt += 1
-        end
-
-        @logger&.warn("[featurehubsdk] failed to update memcache after #{@retry_update_count} retries")
+        sha = sha_of(features)
+        [features, sha] unless sha == @last_sha
       end
 
-      def attempt_atomic_write(current_sha, new_sha, current_internal)
-        if current_sha.nil?
-          !!@dalli.add(sha_key, new_sha)
+      def exchange
+        json, cas = @client.get_cas(item_key)
+        stored = parse(json)
+        features = yield(stored, stored && sha_of(stored))
+        return true if features.nil?
+
+        # a token of 0 would be an unconditional set
+        if json.nil? || cas.zero?
+          !!@client.add(item_key, features.to_json, NEVER_EXPIRE, PLAIN)
         else
-          stored = false
-          @dalli.cas(sha_key) do |current|
-            if current == current_internal
-              stored = true
-              new_sha
-            else
-              current # write back same value — harmless no-op if CAS token still valid
-            end
-          end
-          stored
+          !!@client.set_cas(item_key, features.to_json, cas, NEVER_EXPIRE, PLAIN)
         end
-      end
-
-      def read_features_from_memcache
-        json = @dalli.get(features_key)
-        return [] unless json
-
-        JSON.parse(json)
-      rescue JSON::ParserError
-        []
       end
     end
   end
