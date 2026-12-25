@@ -32,6 +32,11 @@ module FeatureHub
         NAMED_GROUP = /\A(?:\\.|\[(?:\\.|[^\]\\])*\]|(?!\(\?<[^=!])[^\\\[])*\(\?<[^=!]/m
         NAMED_REFERENCE = /\\k<[[:alpha:]_$][[:word:]$]*>/
 
+        # Its name can have a $
+        GROUP_HEADER = /\(\?<[[:alpha:]_$][[:word:]$]*>/
+        # A control character, inside a class only
+        CLASS_CONTROL = /\\c[0-9_]/
+
         private_constant(*constants(false))
 
         # Raises a RegexpError if the pattern is not valid
@@ -71,6 +76,9 @@ module FeatureHub
           # options, comments and the like are Ruby's alone
           raise RegexpError, "invalid group" if @scanner.check(/\(\?(?!:|=|!|<)/)
 
+          header = @scanner.scan(GROUP_HEADER)
+          return header if header
+
           token = (@scanner.scan(NAMED_REFERENCE) if @named_groups) || @scanner.scan(ESCAPE) || @scanner.getch
           # {,2} is a quantifier in Ruby
           return "\\{" if token == "{"
@@ -98,6 +106,9 @@ module FeatureHub
         end
 
         def member
+          control = @scanner.scan(CLASS_CONTROL)
+          return format("\\x%02x", control[-1].ord % 32) if control
+
           @scanner.scan(ESCAPE) || @scanner.getch
         end
 

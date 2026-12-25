@@ -203,6 +203,18 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
       end
     end
 
+    def break_writes
+      broken = true
+      %i[multi].each do |command|
+        allow(client).to receive(command).and_wrap_original do |original, *args, **options, &block|
+          raise Redis::CannotConnectError, "kohn kaen is offline" if broken
+
+          original.call(*args, **options, &block)
+        end
+      end
+      -> { broken = false }
+    end
+
     def break_reads
       broken = true
       %i[get mget].each do |command|

@@ -48,6 +48,24 @@ RSpec.describe "what is logged" do
     end
   end
 
+  it "has nothing of a URL that is where a feature, or part of one, should be" do
+    url = "http://fwend:always@omu.co/features/#{key}?token=wonder"
+    good = { "id" => "1", "key" => "tofu", "version" => 1, "type" => "STRING", "value" => "juad", "l" => false }
+    fields = good.keys.map { |field| good.merge(field => url) }
+    missing = (good.keys - ["key"]).map { |field| good.merge("key" => url).except(field) }
+    [url, *fields, *missing].each do |feature|
+      repository = FeatureHub::Sdk::FeatureHubRepository.new(nil, Logger.new(output))
+      repository.notify("features", [feature], "polling")
+      next unless feature.is_a?(Hash) && feature["version"] == 1
+
+      %w[feature delete_feature].each { |status| repository.notify(status, feature, "polling") }
+    end
+    repository = FeatureHub::Sdk::FeatureHubRepository.new(nil, Logger.new(output))
+    repository.notify("features", [good.merge("type" => nil)], "polling")
+    expect(output.string).to match(/skipped a feature.*tofu/)
+    expect(output.string).not_to match(/fwend|isaan|#{secret}/)
+  end
+
   # JSON's errors quote the start of what they were given, which can cut a key short
   describe "if FeatureHub's answer repeats the URL and is not JSON" do
     let(:answer) { "/features/#{key}?token=wonder" }

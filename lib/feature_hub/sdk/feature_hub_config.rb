@@ -30,9 +30,12 @@ module FeatureHub
       def refresh_if_stale; end
 
       # Gives the repository a context's features. Returns false if they are not used, as the context has changed. An
-      # application's own repository need not know about contexts.
-      def notify_features(type, features, source, context)
-        return @repository.notify_for(context.to_s, type, features, source) if @repository.respond_to?(:notify_for)
+      # application's own repository need not know about contexts. The change is the repository's change_of the context,
+      # if it is known.
+      def notify_features(type, features, source, context, change: nil)
+        if @repository.respond_to?(:notify_for)
+          return @repository.notify_for(context.to_s, type, features, source, **{ change: change }.compact)
+        end
 
         if @repository.respond_to?(:load_for)
           @repository.load_for(context.to_s) { @repository.notify(type, features, source) }

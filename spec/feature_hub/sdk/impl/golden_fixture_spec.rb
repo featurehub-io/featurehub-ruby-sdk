@@ -66,7 +66,10 @@ RSpec.describe "rollout strategies conformance" do
    ['^\x$', "x", true], ['^\u$', "u", true], ['^\u12$', "u12", true], ['^\x4$', "x4", true],
    ['^\u{2}$', "uu", true], ['^[\u{2}]$', "2", true], ['^[\x]$', "x", true], ['^\\\\u{2}$', '\\uu', true],
    ['^\u0041$', "A", true], ['^\x41$', "A", true], ['^\c$', '\\c', true], ['^[\c]$', "\\", true],
-   ['(?<a>m)[\k]', "mk", false], ['(?<a>m)\k<b>', "mm", false], ["(?<a>m)\\k'a'", "mm", false]]
+   ['(?<a>m)[\k]', "mk", false], ['(?<a>m)\k<b>', "mm", false], ["(?<a>m)\\k'a'", "mm", false],
+   ['(?<$>a)\k<$>', "aa", true], ["(?<$>a)$", "ab", false], ['(?<a$b>x)\k<a$b>$', "xx", true],
+   ['^[\c_]$', "\x1f", true], ['^[\c_]$', "_", false], ['^[\c0]$', "\x10", true], ['^[\c9-\c_]$', "\x1a", true],
+   ['^[\c!]$', "\\", true], ['\c0', '\c0', true], ['^[\cA]$', "\x01", true]]
     .each do |pattern, text, result|
     it "finds #{pattern} in #{text.inspect}: #{result}" do
       expect(matches?("STRING", "REGEX", pattern, text)).to be(result)

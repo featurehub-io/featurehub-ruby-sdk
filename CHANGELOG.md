@@ -81,6 +81,9 @@ now stays deleted, and the next write removes it.
 FeatureHub's features are written over it. If only some entries are damaged, the others are used.
 - fix: if Redis or Memcache could not be reached at the start, features that had been removed from FeatureHub stayed there.
 - fix: a stored copy of a feature could undo a change of its key or type.
+- fix: a change that could not be written to the store could be lost, or a removed feature could come back, when
+FeatureHub next sent every feature.
+- fix: a feature whose version is not a number made the whole update fail. It is now skipped, like one without a version.
 - fix: a process whose first update was a single feature could wait for `refresh_timeout` to load the stored features.
 
 Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0):

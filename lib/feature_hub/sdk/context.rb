@@ -267,10 +267,16 @@ module FeatureHub
       def check_user
         user_key = get_attr(ContextKeys::USERKEY).map { |value| ContextHeader.wire_value(value) }.join(",")
         @one_user.check(user_key.empty? ? nil : user_key)
-        @built = [@attributes.dup, @lists.dup]
+        @built = [copy_of(@attributes), @lists.dup]
       rescue ArgumentError
-        @attributes, @lists = @built.map(&:dup)
+        @attributes = copy_of(@built.first)
+        @lists = @built.last.dup
         raise
+      end
+
+      # The application may change a list, or text, that it gave
+      def copy_of(attributes)
+        attributes.transform_values { |values| values.map(&:dup) }
       end
 
       # What identifies the features held, if they are for the attributes as last built

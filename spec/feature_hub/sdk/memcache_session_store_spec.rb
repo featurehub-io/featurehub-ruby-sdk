@@ -928,6 +928,18 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
   it_behaves_like "a store that can be damaged, or out of reach" do
     let(:store_text) { ->(text) { client.set(item_key, text, 0, { raw: true, compress: false }) } }
 
+    def break_writes
+      broken = true
+      %i[add set_cas].each do |command|
+        allow(client).to receive(command).and_wrap_original do |original, *args, **options, &block|
+          raise Dalli::NetworkError, "kohn kaen is offline" if broken
+
+          original.call(*args, **options, &block)
+        end
+      end
+      -> { broken = false }
+    end
+
     def break_reads
       broken = true
       allow(client).to receive(:get_cas).and_wrap_original do |original, *args|

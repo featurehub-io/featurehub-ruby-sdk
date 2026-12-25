@@ -137,7 +137,10 @@ module FeatureHub
         @context_lock.synchronize do
           # together, so that they always agree on which is the current one
           @repository.context_changed(new_header) if @repository.respond_to?(:context_changed)
-          return false if new_header == @context
+          # the repository may have been told of a change, and of a change back, that this was not
+          last_change = @repository_change
+          @repository_change = @repository.change_of(new_header) if @repository.respond_to?(:change_of)
+          return false if new_header == @context && last_change == @repository_change
 
           # the ETag is of the features for the old context
           @etag = nil
@@ -274,7 +277,7 @@ module FeatureHub
           # the context changed while waiting, so another request is on its way for the new one
           return if change != @change
 
-          used = notify_features("features", features, "polling", context)
+          used = notify_features("features", features, "polling", context, change: @repository_change)
           # an application's own repository could have changed it
           return if !used || change != @change
 

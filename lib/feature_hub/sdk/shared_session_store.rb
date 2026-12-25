@@ -239,7 +239,7 @@ module FeatureHub
       # If the store cannot be read, the next refresh or update tries again. The features are taken from the repository
       # while no update can be written, or they could undo one.
       def reconcile
-        @mutex.synchronize { reconcile_now }
+        @mutex.synchronize { reconcile_now if connected? }
       end
 
       def reconcile_now
@@ -263,14 +263,22 @@ module FeatureHub
         removed_ids = ids_of(@last_features || []) - ids_of(features)
         # including any that could not be written, which are newer than those stored
         removed = without(merge_features(@known_features || [], @last_features || []), ids_of(features))
-        # as in the repository, an older version does not replace a newer one
+        # one that was sent to this process, but could not be written, may have been stored by another since. A newer
+        # copy of it has been made again, and is kept.
+        given_up = without(@known_features || [], ids_of(features))
         known = ids_and_features(@known_features || [])
-        @known_features = features.map { |f| [f, known[f["id"]]].compact.max_by { |v| version_of(v) } }
+        @known_features = features.map { |feature| newest(feature, known[feature["id"]]) }
 
         @full_set = true
         @unwritten = []
-        @unremoved = without(@unremoved, ids_of(features))
-        write(features, removed) { removed_ids }
+        @unremoved = merge_features(without(@unremoved, ids_of(features)), given_up)
+        write(@known_features, removed) { removed_ids }
+      end
+
+      # As in the repository, an older version does not replace a newer one, unless it has been renamed
+      def newest(feature, known)
+        older = known && known["key"] == feature["key"] && version_of(known) > version_of(feature)
+        older ? known : feature
       end
 
       # Returns false if the repository was updated meanwhile. What was read may then be older than what it holds, and

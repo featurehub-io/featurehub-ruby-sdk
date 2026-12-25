@@ -83,6 +83,23 @@ RSpec.describe "the requests of a server-evaluated context" do
         expect([sent.last, context.string("shop")]).to eq(["country=isaan"] * 2)
       end
 
+      # two threads building: one has told only the repository of its change when the other changes back
+      it "bring nothing from before a change that only the repository was told of" do
+        first = Thread.new { context.country("isaan").build }
+        wait_until { sent.size == 2 }
+        config.repository.context_changed("country=bangkok")
+        second = Thread.new { config.new_context.country("isaan").build }
+        wait_until { config.repository.current_context?("country=isaan") }
+        sleep(0.1)
+        answers["isaan"] << [200, JSON.generate([{ features: [feature("late")] }])]
+        wait_until { sent.size == 3 }
+        expect([config.repository.ready?, config.repository.extract_feature_state.map { |f| f["value"] }])
+          .to eq([false, ["nobody"]])
+        answers["isaan"] << 200
+        expect([first.join(5), second.join(5)]).to eq([first, second])
+        expect(context.string("shop")).to eq("country=isaan")
+      end
+
       it "do not make the repository ready for the old attributes, between the change and its request" do
         old = Thread.new { context.country("isaan").build }
         wait_until { sent.size == 2 }
@@ -219,6 +236,26 @@ RSpec.describe "the requests of a server-evaluated context" do
       expect([context.string("shop"), config.connection_failed?]).to eq([nil, false])
       receivers.last.notify("features", [shop("juad")])
       expect(context.string("shop")).to eq("juad")
+    end
+
+    it "are not read again if the attributes change back, until they are fetched again" do
+      context.country("isaan").build
+      receivers.last.notify("features", [shop("isaan's")])
+      %w[bangkok isaan].each { |name| context.country(name).build }
+      expect(context.string("shop")).to be_nil
+      receivers.last.notify("features", [shop("isaan's")])
+      expect(context.string("shop")).to eq("isaan's")
+    end
+
+    it "can still be read after reconnecting with the same attributes" do
+      context.country("isaan").build
+      receivers.last.notify("features", [shop("isaan's")])
+      late = receivers.last
+      config.force_new_edge_service
+      context.build
+      expect(context.string("shop")).to eq("isaan's")
+      late.notify("features", [])
+      expect(context.string("shop")).to eq("isaan's")
     end
 
     it "stay the old attributes' if what arrives for the new ones is not features" do

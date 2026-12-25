@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 # feature-store.yaml repository_rules.store-set-with-nothing-valid and redis_store.attach.like_attaching. Needs client,
-# config, store, seed, stored, feature, ling, orm, tofu, store_text and break_reads, which makes every read fail until
-# the block it returns is called.
+# config, store, seed, stored, feature, ling, orm, tofu, store_text, and break_reads and break_writes, which make every
+# read or write fail until the block they return is called.
 RSpec.shared_examples "a store that can be damaged, or out of reach" do
   let(:repository) { config.repository }
 
@@ -61,5 +61,57 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
     repair.call
     store.send(:refresh)
     expect(held).to eq(%w[ling orm tofu])
+  end
+
+  # write_given_up: the first of these is stored, and the second is what FeatureHub sent while writes failed
+  describe "after a write that failed" do
+    before do
+      seed([ling])
+      store
+      repair = break_writes
+      repository.notify("feature", unwritten, "polling")
+      repair.call
+    end
+
+    context "of a newer version than FeatureHub's next full set has" do
+      let(:unwritten) { feature("ling", 5, "always wonder") }
+
+      it "writes the newer one, which the repository has kept" do
+        repository.notify("features", [ling], "polling")
+        expect(repository.feature("ling_key").version).to eq(5)
+        expect(stored).to eq([unwritten])
+        store.send(:refresh)
+        expect(repository.feature("ling_key").version).to eq(5)
+      end
+    end
+
+    context "of a feature that another process then stores, and FeatureHub's next full set leaves out" do
+      let(:unwritten) { orm }
+
+      it "removes it, but not a newer one, nor one this process never had" do
+        seed([ling, orm, tofu])
+        repository.notify("features", [ling], "polling")
+        expect(stored.map { |f| f["id"] }.sort).to eq(%w[ling tofu])
+        store.send(:refresh)
+        expect(held).to eq(%w[ling tofu])
+      end
+
+      it "keeps a newer one" do
+        seed([ling, feature("orm", 2)])
+        repository.notify("features", [ling], "polling")
+        expect(stored.map { |f| f["id"] }.sort).to eq(%w[ling orm])
+      end
+    end
+  end
+
+  it "writes nothing more once it is closed, though it was never read" do
+    seed([ling])
+    repair = break_reads
+    store
+    repository.notify("features", [orm], "polling")
+    repair.call
+    store.close
+    store.send(:refresh)
+    expect(stored).to eq([ling])
   end
 end

@@ -3,6 +3,8 @@
 require_relative "../../support/environment"
 
 RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
+  include EnvironmentHelper
+
   it "api keys should be of a consistent type" do
     expect do
       FeatureHub::Sdk::FeatureHubConfig.new("http://localhost", ["abs*123", "123", "xyz"])
@@ -10,6 +12,8 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
   end
 
   describe "no-edge mode" do
+    around { |example| with_env("FEATUREHUB_EDGE_URL" => nil) { example.run } }
+
     it "enters no-edge mode when no url or keys are provided and env vars are absent" do
       config = FeatureHub::Sdk::FeatureHubConfig.new
       aggregate_failures do
@@ -225,8 +229,6 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
 
   # feature-store.yaml conformance: read-only-refuses
   describe ".read_only" do
-    include EnvironmentHelper
-
     it "takes the key from FEATUREHUB_CLIENT_API_KEY if it is not given one" do
       config = with_env("FEATUREHUB_CLIENT_API_KEY" => "omuco/isaan/ling*orm") { described_class.read_only }
       aggregate_failures do
@@ -267,9 +269,11 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
     end
 
     it "is not chosen by leaving out the host" do
-      config = described_class.new(nil, ["omuco/isaan/ling*orm"])
-      expect(config).not_to be_read_only
-      expect(config.api_keys).to eq([])
+      with_env("FEATUREHUB_EDGE_URL" => nil) do
+        config = described_class.new(nil, ["omuco/isaan/ling*orm"])
+        expect(config).not_to be_read_only
+        expect(config.api_keys).to eq([])
+      end
     end
   end
 end

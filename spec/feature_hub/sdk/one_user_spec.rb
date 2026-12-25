@@ -36,6 +36,16 @@ RSpec.describe "a server-evaluated key" do
     end
   end
 
+  it "keeps the user's attributes as they were if the application changes the list, or text, it gave" do
+    users = [+"kwong"]
+    context.attribute_value(:userkey, users).build
+    users[0].replace("sirilak")
+    expect { context.build }.to refused
+    users[0] = "sirilak"
+    context.country("bangkok").build
+    expect(edge.requests.last.headers["x-featurehub"]).to eq("country=bangkok,userkey=kwong")
+  end
+
   it "refuses another user in another context of the same config, and after reconnecting" do
     context.user_key("kwong").build
     expect { config.new_context.user_key("sirilak").build }.to refused

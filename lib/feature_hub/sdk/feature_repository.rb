@@ -18,7 +18,8 @@ module FeatureHub
 
       # Edge always sends a version and a type, and a feature is of no use without them
       def self.feature?(feature)
-        feature.is_a?(Hash) && %w[key version type].none? { |field| feature[field].nil? }
+        feature.is_a?(Hash) && feature["key"].respond_to?(:to_sym) && feature["version"].is_a?(Numeric) &&
+          !feature["type"].nil?
       end
 
       def initialize(apply_features = nil, logger = nil)
@@ -39,6 +40,8 @@ module FeatureHub
         @connection = 0
         # the header of the context that was built last; empty if there has been none on this connection
         @current_context = ""
+        # the same, but kept when there is a new connection
+        @last_context = nil
         # counts the changes of context, as one can change and change back
         @change = 0
         # whether the features held are from before a change of context, and the new one's have still to arrive
@@ -107,7 +110,9 @@ module FeatureHub
         @update_lock.synchronize do
           next if current_context?(header)
 
-          @current_context = header.to_s
+          # if it changes back, its features have to be fetched again, but not only because there is a new connection
+          @loaded_for = :outdated unless @loaded_for.nil? || header.to_s == @last_context
+          @last_context = @current_context = header.to_s
           @change += 1
           @awaiting = @full_set
           @feature_hub_current = false
@@ -295,7 +300,7 @@ module FeatureHub
       def tell(listener, event)
         listener.call(event)
       rescue StandardError => e
-        @logger&.error("[featurehubsdk] a connection listener failed: #{e.message}")
+        @logger&.error("[featurehubsdk] a connection listener failed: #{EdgeUrl.error_text(e)}")
       end
 
       def apply_update(status, data, source = "unknown", only_source: false)
@@ -327,7 +332,7 @@ module FeatureHub
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
           @ready = true
           notify_raw_listeners_async { |l| l.process_updates(data, source) }
-          @logger&.debug("[featurehubsdk] full updates from #{source} are #{data}")
+          @logger&.debug("[featurehubsdk] full update from #{source} with #{data.size} features")
         when :feature
           return unless valid_feature?(data, source)
 
@@ -338,13 +343,13 @@ module FeatureHub
             @ready = true
           end
           notify_raw_listeners_async { |l| l.process_update(data, source) }
-          @logger&.debug("[featurehubsdk] single feature update from #{source} are #{data}")
+          @logger&.debug("[featurehubsdk] update from #{source} of #{name_of(data)}")
         when :delete_feature
           return unless data && (data["key"] || data["id"])
 
           delete_feature(data) unless @awaiting
           notify_raw_listeners_async { |l| l.delete_feature(data, source) }
-          @logger&.debug("[featurehubsdk] delete from #{source} are #{data}")
+          @logger&.debug("[featurehubsdk] delete from #{source} of #{name_of(data)}")
         end
       end
 
@@ -378,8 +383,18 @@ module FeatureHub
       def valid_feature?(feature, source)
         return true if self.class.feature?(feature)
 
-        @logger&.warn("[featurehubsdk] skipped a feature from #{source} without a key, version or type: #{feature}")
+        @logger&.warn("[featurehubsdk] skipped a feature from #{source} without a key, version or type: " \
+                      "#{name_of(feature)}")
         false
+      end
+
+      # A feature's key and version, to log. The rest is left out, as is a key that cannot be a feature's: a damaged
+      # answer can have a URL anywhere, with an API key or a password in it.
+      def name_of(feature)
+        key, version = feature.values_at("key", "version") if feature.is_a?(Hash)
+        return "(no usable key)" unless key.is_a?(String) && key.match?(/\A[\w.-]+\z/)
+
+        version.is_a?(Integer) ? "#{key} version #{version}" : key
       end
 
       # This is every feature there is, so any others have gone. A shared store's may be out of date, though, unless it
@@ -466,7 +481,7 @@ module FeatureHub
       def deliver(listener)
         yield listener
       rescue StandardError => e
-        @logger&.error("[featurehubsdk] a raw update listener failed: #{e.message}")
+        @logger&.error("[featurehubsdk] a raw update listener failed: #{EdgeUrl.error_text(e)}")
       end
 
       # How many updates the raw listeners have still to be given

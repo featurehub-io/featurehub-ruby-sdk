@@ -126,6 +126,18 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
     end
   end
 
+  # featurehub-protocol.yaml required_fields: it counts as not in the set
+  it "skips a feature whose version is not a number, or whose key is not text, and uses the others" do
+    logger = instance_double(Logger, warn: nil, debug: nil, info: nil)
+    repo = described_class.new(nil, logger)
+    bad = [feature("1", "old", "2"), feature("3", 7, 1), feature("4", ["old"], 1)]
+    2.times { |i| repo.notify("features", [feature("1", "old", 1), feature("2", "new", i)], "polling") }
+    repo.notify("features", [*bad, feature("2", "new", 2)], "polling")
+    bad.each { |one| repo.notify("feature", one, "polling") }
+    expect([repo.value("old"), repo.value("new")]).to eq([nil, "new 2"])
+    expect(logger).to have_received(:warn).exactly(6).times
+  end
+
   it "compares by key a feature without an id" do
     repo.notify("features", [feature(nil, "old", 1), feature(nil, "new", 1)])
     repo.notify("feature", feature(nil, "new", 2))
