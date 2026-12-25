@@ -31,6 +31,8 @@ module FeatureHub
         @update_lock = Monitor.new
         @revision = 0
         @feature_hub_set = false
+        # whether they come from a shared store alone, in read-only mode
+        @store_is_source = false
         @deliveries = 0
         @features = {}
         @ready = false
@@ -78,10 +80,10 @@ module FeatureHub
       end
 
       # Used by ContextReceiver. Deciding whether the context is the current one and applying the update are one step.
-      def notify_for(header, status, data, source, change: @change)
+      def notify_for(header, status, data, source, change: @change, connection: @connection) # rubocop:disable Metrics/ParameterLists
         listeners = nil
         @update_lock.synchronize do
-          return false unless current_context?(header) && change == @change
+          return false unless current_context?(header) && change == @change && connection == @connection
 
           # anything else is ignored, and leaves the features held as those of whichever context they were
           if full_set?(status, data)
@@ -219,7 +221,10 @@ module FeatureHub
 
       # Gives the repository a full set that is right whatever it holds, as from the only source there is
       def replace_features(features, source)
-        @update_lock.synchronize { apply_update("features", features, source, only_source: true) }
+        @update_lock.synchronize do
+          apply_update("features", features, source, only_source: true)
+          @store_is_source = true
+        end
       end
 
       def feature(key, attrs = nil)
@@ -359,9 +364,9 @@ module FeatureHub
 
       # A file's features would remove FeatureHub's, which it need not send again
       def too_late?(source)
-        return false unless @feature_hub_set && YAML_SOURCES.include?(source)
+        return false unless (@feature_hub_set || @store_is_source) && YAML_SOURCES.include?(source)
 
-        @logger&.warn("[featurehubsdk] ignored the features from #{source}, as FeatureHub has sent its own")
+        @logger&.warn("[featurehubsdk] ignored the features from #{source}, as there are FeatureHub's own")
         true
       end
 

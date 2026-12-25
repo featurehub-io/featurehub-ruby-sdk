@@ -29,12 +29,14 @@ module FeatureHub
       # Called when a feature is asked for: only passive polling does anything
       def refresh_if_stale; end
 
-      # Gives the repository a context's features. Returns false if they are not used, as the context has changed. An
+      # Gives the repository a context's features. Returns false if they are not used, as the context has changed, or
+      # there is another connection by now. An
       # application's own repository need not know about contexts. The change is the repository's change_of the context,
       # if it is known.
       def notify_features(type, features, source, context, change: nil)
         if @repository.respond_to?(:notify_for)
-          return @repository.notify_for(context.to_s, type, features, source, **{ change: change }.compact)
+          return @repository.notify_for(context.to_s, type, features, source,
+                                        **{ change: change, connection: @connection }.compact)
         end
 
         if @repository.respond_to?(:load_for)
@@ -281,7 +283,9 @@ module FeatureHub
         if @client_evaluated
           ClientEvalFeatureContext.new(@repository, edge_service, @logger)
         else
-          ServerEvalFeatureContext.new(@repository, edge_service, @logger, one_user: @one_user)
+          # without a key nothing is evaluated for anyone
+          one_user = @one_user unless @api_keys.empty?
+          ServerEvalFeatureContext.new(@repository, edge_service, @logger, one_user: one_user)
         end
       end
 

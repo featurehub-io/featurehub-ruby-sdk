@@ -255,11 +255,21 @@ module FeatureHub
           # next poll from happening however
           @logger&.error("featurehub: failed to connect or similar error #{error_text(e)}")
         ensure
-          @context_lock.synchronize { @last_request = Object.new if change == @change }
+          request_ended(change)
         end
       end
 
       # rubocop:enable Naming/AccessorMethodName
+
+      # Whoever is waiting is waiting for the current context, so it need not wait any longer, whichever thread asked
+      def request_ended(change)
+        @context_lock.synchronize do
+          next if change != @change
+
+          @last_request = Object.new
+          @task_lock.synchronize { @waiting.each(&:set) }
+        end
+      end
 
       def rejected(status, change)
         closed = @cancel

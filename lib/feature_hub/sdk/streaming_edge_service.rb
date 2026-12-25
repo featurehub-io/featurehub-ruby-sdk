@@ -125,12 +125,19 @@ module FeatureHub
         when :features
           notify_features(event.type, EdgeUrl.parse_json(event.data), "streaming", nil)
         when :feature, :delete_feature
-          @repository.notify(event.type, EdgeUrl.parse_json(event.data), "streaming")
+          update(event.type, EdgeUrl.parse_json(event.data))
         when :failure
           fail_permanently("FeatureHub reported a failure")
         when :config
           process_config(EdgeUrl.parse_json(event.data))
         end
+      end
+
+      # An application's own repository need not know about connections
+      def update(type, feature)
+        return @repository.notify(type, feature, "streaming") unless @repository.respond_to?(:notify_for)
+
+        notify_features(type, feature, "streaming", nil)
       end
 
       # A 4xx means the key is not accepted, and asking again will not change that. The client retries anything else.

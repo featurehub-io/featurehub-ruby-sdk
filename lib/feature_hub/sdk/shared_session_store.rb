@@ -87,8 +87,6 @@ module FeatureHub
       end
 
       def process_updates(features, source)
-        return restore_after(source) if @read_only
-
         follow(source) do
           write_full_set(features)
         end
@@ -216,16 +214,6 @@ module FeatureHub
           @repository.replace_features(features, self.class::SOURCE)
           @last_sha = sha
           @last_features = features
-        end
-      end
-
-      # A YAML store's features replace all of the repository's, and the application may create one after this store.
-      # These are given back at once, as a refresh would skip them until they next change.
-      def restore_after(source)
-        return unless FeatureHubRepository::YAML_SOURCES.include?(source)
-
-        @delivery.synchronize do
-          @repository.replace_features(@last_features, self.class::SOURCE) if @last_features && connected?
         end
       end
 

@@ -1,10 +1,13 @@
 # frozen_string_literal: true
 
 require "tmpdir"
+require_relative "environment"
 
 # feature-store.yaml conformance: read-only-*. Needs client, options, seed, stored, feature, ling, orm, tofu and logger,
 # and lets for empty_store, which loses what is stored, and store_text, which replaces it with some text.
 RSpec.shared_examples "a read-only store" do |write_commands, read_command|
+  include EnvironmentHelper
+
   let(:key) { "omuco/isaan/ling*orm" }
   let(:config) { FeatureHub::Sdk::FeatureHubConfig.read_only(key) }
   let(:repository) { config.repository }
@@ -19,25 +22,24 @@ RSpec.shared_examples "a read-only store" do |write_commands, read_command|
   end
 
   it "loads the stored features, evaluates their strategies, and makes no connection" do
-    ENV["FEATUREHUB_EDGE_URL"] = "http://kwong.example"
-    strategy = { "id" => "juad", "value" => "always wonder",
-                 "attributes" => [{ "conditional" => "EQUALS", "fieldName" => "userkey", "type" => "STRING",
-                                    "values" => ["lingling kwong"] }] }
-    seed([ling.merge("strategies" => [strategy])])
-    expect(FeatureHub::Sdk::StreamingEdgeService).not_to receive(:new)
-    expect(FeatureHub::Sdk::PollingEdgeService).not_to receive(:new)
-    store
-    config.use_polling_edge_service(1)
-    config.init
-    aggregate_failures do
-      expect(config.edge_url).to be_nil
-      expect(store).to be_connected
-      expect(repository).to be_ready
-      expect(config.new_context.user_key("lingling kwong").build.feature("ling_key").string).to eq("always wonder")
-      expect(config.new_context.user_key("orm").build.feature("ling_key").string).to eq("kwong pastry")
+    with_env("FEATUREHUB_EDGE_URL" => "http://kwong.example") do
+      strategy = { "id" => "juad", "value" => "always wonder",
+                   "attributes" => [{ "conditional" => "EQUALS", "fieldName" => "userkey", "type" => "STRING",
+                                      "values" => ["lingling kwong"] }] }
+      seed([ling.merge("strategies" => [strategy])])
+      expect(FeatureHub::Sdk::StreamingEdgeService).not_to receive(:new)
+      expect(FeatureHub::Sdk::PollingEdgeService).not_to receive(:new)
+      store
+      config.use_polling_edge_service(1)
+      config.init
+      aggregate_failures do
+        expect(config.edge_url).to be_nil
+        expect(store).to be_connected
+        expect(repository).to be_ready
+        expect(config.new_context.user_key("lingling kwong").build.feature("ling_key").string).to eq("always wonder")
+        expect(config.new_context.user_key("orm").build.feature("ling_key").string).to eq("kwong pastry")
+      end
     end
-  ensure
-    ENV.delete("FEATUREHUB_EDGE_URL")
   end
 
   it "is ready with an empty set" do
@@ -160,6 +162,37 @@ RSpec.shared_examples "a read-only store" do |write_commands, read_command|
         expect(repository.feature("tofu_key")).not_to be_exists
       end
     end
+  end
+
+  def yaml_store(text)
+    Dir.mktmpdir do |dir|
+      file = File.join(dir, "chago.yaml")
+      File.write(file, "flagValues:\n  tofu_key: #{text}\n")
+      FeatureHub::Sdk::LocalYamlStore.new(repository, filename: file)
+    end
+  end
+
+  # as yaml.store.after_featurehub: the store is the source here
+  it "keeps its features at every moment while a YAML store is created, and tells no listener of the file's" do
+    seed([ling])
+    store
+    listener = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener, process_updates: nil)
+    config.register_raw_update_listener(listener)
+    deliveries = 0
+    allow(Concurrent::Future).to receive(:execute) { deliveries += 1 }
+    yaml_store("char-siu")
+    expect([repository.value("ling_key"), repository.value("tofu_key")]).to eq(["kwong pastry", nil])
+    expect(deliveries).to eq(0)
+  end
+
+  it "uses a YAML store's features until it has some of its own" do
+    empty_store
+    store
+    yaml_store("char-siu")
+    expect(repository.value("tofu_key")).to eq("char-siu")
+    seed([ling])
+    refresh
+    expect([repository.value("ling_key"), repository.value("tofu_key")]).to eq(["kwong pastry", nil])
   end
 
   it "is closed by the config" do

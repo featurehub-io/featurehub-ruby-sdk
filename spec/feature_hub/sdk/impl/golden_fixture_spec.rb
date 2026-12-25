@@ -159,6 +159,31 @@ RSpec.describe "rollout strategies conformance" do
     end
   end
 
+  # from node-semver 7.8.1: build metadata is removed from anywhere in a range
+  it "ignores build metadata in a range, though a part is missing" do
+    ["^1.2+build", "~1.2+b.1", "1+b", ">=1.2+b <1.4+c", "1.2+b - 1.4+c", "1.x+b", "^1.2 +b", "2.x || 1.2+b", "^1.2+01"]
+      .each do |range|
+      expect(["1.2.5", "2.5.0"].map { |version| matches?("SEMANTIC_VERSION", "INCLUDES", range, version) })
+        .to eq([true, range.start_with?("2")]), range
+    end
+    ["^1.2+", "^1.2+b_c", "1.2 + b"].each do |range|
+      expect(matches?("SEMANTIC_VERSION", "INCLUDES", range, "1.2.5")).to be(false), range
+    end
+  end
+
+  # and one alternative that is any version is the whole range, which has no pre-releases
+  it "includes no pre-release if an alternative is any version" do
+    ["* || >=1.2.3-beta", ">=1.2.3-beta || *", ">=0.0.0 || 1.2.3-beta", "|| 1.2.3-beta", ">=0 || 1.2.3-beta",
+     "^x || 1.2.3-beta", "* * || 1.2.3-beta", "* - * || 1.2.3-beta"].each do |range|
+      expect(%w[1.2.3-beta 3.0.0].map { |version| matches?("SEMANTIC_VERSION", "INCLUDES", range, version) })
+        .to eq([false, true]), range
+    end
+    expect(matches?("SEMANTIC_VERSION", "INCLUDES", "0.0.0-0 ~0", "0.0.0-0")).to be(true)
+    [">=0.0.0-0 || 1.2.3-beta", "* >=1.2.3-beta || 1", "<* || 1.2.3-beta"].each do |range|
+      expect(matches?("SEMANTIC_VERSION", "INCLUDES", range, "1.2.3-beta")).to be(true), range
+    end
+  end
+
   it "does not match an attribute of a type it does not know" do
     ["COLOUR", nil].product(%w[EQUALS NOT_EQUALS EXCLUDES REGEX]).each do |type, conditional|
       expect(matches?(type, conditional, "tofu", "char-siu")).to be(false)

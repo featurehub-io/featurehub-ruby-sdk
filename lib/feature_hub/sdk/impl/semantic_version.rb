@@ -68,19 +68,25 @@ module FeatureHub
       # hyphen ranges, x-ranges, tildes and carets.
       class SemanticVersionRange
         PART = /#{SemanticVersion::NUMBER}|[xX*]/
-        PARTIAL = /([v=\s]*)(#{PART})(?:\.(#{PART})(?:\.(#{PART})(?:-(#{SemanticVersion::IDENTIFIERS}))?
-                   (?:\+#{SemanticVersion::IDENTIFIERS})?)?)?/x
-        HYPHEN = /\A#{PARTIAL}\s+-\s+#{PARTIAL}\z/
+        PARTIAL = /([v=\s]*)(#{PART})(?:\.(#{PART})(?:\.(#{PART})(?:-(#{SemanticVersion::IDENTIFIERS}))?)?)?/x
+        BUILD = /\+#{SemanticVersion::IDENTIFIERS}/
+        HYPHEN = /\A\s?#{PARTIAL} - #{PARTIAL}\s?\z/
         COMPARATOR = /\A(\^|~>?|[<>]?=?)#{PARTIAL}\z/
+        ZERO = SemanticVersion.new([0, 0, 0])
         NOTHING = [["<", SemanticVersion.new([0, 0, 0], ["0"])]].freeze
 
-        private_constant :PART, :PARTIAL, :HYPHEN, :COMPARATOR, :NOTHING
+        private_constant :PART, :PARTIAL, :BUILD, :HYPHEN, :COMPARATOR, :ZERO, :NOTHING
 
         # Returns nil if the text is not a range
         def self.parse(text)
-          sets = text.split("||", -1).map { |set| parse_set(set.strip) }
-          sets = [[]] if sets.empty?
-          sets.any?(&:nil?) ? nil : new(sets)
+          # build metadata means nothing in a range, wherever it is
+          sets = text.gsub(/\s+/, " ").split("||", -1).map { |set| parse_set(set.strip.gsub(BUILD, "")) }
+          return nil if sets.any?(&:nil?)
+
+          # >=0.0.0 is any version. An alternative that is only that is the whole range, so that no other lets a
+          # pre-release in.
+          sets = sets.map { |set| set.reject { |operator, bound| operator == ">=" && bound == ZERO } }
+          new(sets.empty? || sets.any?(&:empty?) ? [[]] : sets)
         end
 
         # A list of [operator, version], all of which must hold

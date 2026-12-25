@@ -83,6 +83,18 @@ RSpec.describe "the requests of a server-evaluated context" do
         expect([sent.last, context.string("shop")]).to eq(["country=isaan"] * 2)
       end
 
+      it "need not wait for an earlier one, if the timer has already fetched the new attributes' features" do
+        old = Thread.new { context.country("isaan").build }
+        wait_until { sent.size == 2 }
+        new = Thread.new { context.country("bangkok").build }
+        edge_service = config.get_or_create_edge_service
+        wait_until { edge_service.current_context?("country=bangkok") }
+        answers["bangkok"] << 200
+        Thread.new { edge_service.send(:get_updates) }
+        expect([old.join(3), new.join(3)]).to eq([old, new])
+        expect([sent.size, context.string("shop")]).to eq([3, "country=bangkok"])
+      end
+
       # two threads building: one has told only the repository of its change when the other changes back
       it "bring nothing from before a change that only the repository was told of" do
         first = Thread.new { context.country("isaan").build }

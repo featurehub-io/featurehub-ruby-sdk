@@ -482,7 +482,7 @@ config.new_context.user_key("user-123").build.feature("MY_FLAG").boolean
 - The store is read when it is created, and then every `refresh_timeout` seconds: 5 by default in this mode, not 300.
 - The store is never written to. Redis credentials need only `GET` and `MGET`, and what your client needs to connect.
 - `config.repository.ready?` is false until features have been read. If there are none yet, or the store is out of reach, it keeps looking. Once ready, it keeps the features it has if the store fails or is emptied.
-- With a `LocalYamlStore` as well, the features from Redis or Memcache replace those from the file once they have been read. To override them locally, use `LocalYamlValueInterceptor`.
+- With a `LocalYamlStore` as well, the features from Redis or Memcache replace those from the file once they have been read. A `LocalYamlStore` created after that is ignored. To override them locally, use `LocalYamlValueInterceptor`.
 - As there is no other source of features, a mistake raises an `ArgumentError` rather than being logged: no API key, one without an environment id, a server-evaluated key, no store, or a `refresh_timeout` that is not more than 0.
 - In a web server that forks, create the config and the store in the post-fork hook.
 

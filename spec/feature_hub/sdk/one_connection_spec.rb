@@ -43,6 +43,41 @@ RSpec.describe "one connection" do
     raise "it did not happen"
   end
 
+  # An answer that is already being read when the connection is replaced
+  describe "that has been replaced" do
+    let(:newer) do
+      { "id" => "2", "key" => "tofu", "version" => 1, "type" => "STRING", "value" => "juad", "l" => false }
+    end
+
+    def replace_while_reading
+      replaced = false
+      allow(FeatureHub::Sdk::EdgeUrl).to receive(:parse_json).and_wrap_original do |original, text|
+        unless replaced
+          replaced = true
+          config.force_new_edge_service
+          config.repository.notify("features", [newer], "polling")
+        end
+        original.call(text)
+      end
+      yield config.get_or_create_edge_service
+      expect(replaced).to be(true)
+      expect(config.repository.extract_feature_state).to eq([newer])
+    end
+
+    { "features" => :itself, "feature" => :first, "delete_feature" => :first }.each do |type, part|
+      it "changes nothing by a late #{type} event" do
+        data = JSON.generate(JSON.parse(features).public_send(part))
+        data = JSON.generate(newer.merge("version" => 9)) if type == "delete_feature"
+        replace_while_reading { |old| old.send(:process_event, SSE::StreamEvent.new(type.to_sym, data)) }
+      end
+    end
+
+    it "changes nothing by a late answer to a poll" do
+      config.use_polling_edge_service(30)
+      replace_while_reading { |old| old.send(:get_updates) }
+    end
+  end
+
   # Makes the gap between a check and what it guards wide enough for every thread to be in it
   def slow_down(type)
     allow(type).to receive(:new).and_wrap_original do |original, *args, **options, &block|

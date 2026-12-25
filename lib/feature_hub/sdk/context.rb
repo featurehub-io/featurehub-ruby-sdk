@@ -215,7 +215,7 @@ module FeatureHub
 
     # context used when evaluating server side
     class ServerEvalFeatureContext < ClientContext
-      # one_user is shared by all the contexts of a config
+      # one_user is shared by all the contexts of a config; nil if they can be for anyone
       def initialize(repo, edge, logger = nil, one_user: OneUser.new)
         super(repo)
 
@@ -266,7 +266,7 @@ module FeatureHub
 
       def check_user
         user_key = get_attr(ContextKeys::USERKEY).map { |value| ContextHeader.wire_value(value) }.join(",")
-        @one_user.check(user_key.empty? ? nil : user_key)
+        @one_user&.check(user_key.empty? ? nil : user_key)
         @built = [copy_of(@attributes), @lists.dup]
       rescue ArgumentError
         @attributes = copy_of(@built.first)

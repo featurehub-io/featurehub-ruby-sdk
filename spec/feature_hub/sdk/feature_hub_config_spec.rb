@@ -43,6 +43,13 @@ RSpec.describe FeatureHub::Sdk::FeatureHubConfig do
       expect { config.init }.not_to raise_error
     end
 
+    it "takes any number of users, as there is no server-evaluated key" do
+      config = FeatureHub::Sdk::FeatureHubConfig.new
+      contexts = [nil, "kwong", "sirilak"].map { |user| config.new_context.user_key(user).build }
+      expect(contexts.last.get_attr(:userkey)).to eq(["sirilak"])
+      expect(contexts.first.user_key("fiona").build.get_attr(:userkey)).to eq(["fiona"])
+    end
+
     it "new_context returns a server context backed by a null edge service" do
       config = FeatureHub::Sdk::FeatureHubConfig.new
       expect(config.new_context).to be_a(FeatureHub::Sdk::ServerEvalFeatureContext)
