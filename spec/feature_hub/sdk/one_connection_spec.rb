@@ -220,6 +220,36 @@ RSpec.describe "one connection" do
     expect([opened.size, dropped.size]).to eq([2, 1])
   end
 
+  # featurehub-protocol.yaml transport.replaced_connection.carry_on
+  it "cannot be a stream if the user of a server-evaluated key has attributes, which it cannot send" do
+    server = FakeEdge.new { [200, {}, "[]"] }
+    server_config = FeatureHub::Sdk::FeatureHubConfig.new(server.url, ["omuco/isaan/ling"])
+    server_config.use_polling_edge_service(30)
+    context = server_config.new_context.user_key("orm").build
+    server_config.edge_service_provider(FeatureHub::Sdk::StreamingEdgeService.method(:new))
+    expect { server_config.init }.to raise_error(ArgumentError, /use polling/)
+    expect([context.string("tofu"), server.requests.size]).to eq([nil, 1])
+  ensure
+    server_config.close
+    server.close
+  end
+
+  it "is given the user's attributes if it is an application's own" do
+    given = []
+    connection = Class.new(FeatureHub::Sdk::EdgeService) do
+      define_method(:carry_on) { |header| given << [:carry_on, header] }
+      define_method(:context_change) { |header| given << [:context_change, header] }
+      define_method(:poll) { given << [:poll] }
+    end
+    own_config = FeatureHub::Sdk::FeatureHubConfig.new("http://127.0.0.1:1", ["omuco/isaan/ling"])
+    own_config.edge_service_provider(connection.method(:new))
+    own_config.new_context.user_key("orm").build
+    own_config.force_new_edge_service.poll
+    expect(given).to eq([[:context_change, "userkey=orm"], [:carry_on, "userkey=orm"], [:poll]])
+  ensure
+    own_config.close
+  end
+
   it "is told of a context made before a fork, though it has not changed" do
     sent = Queue.new
     server = FakeEdge.new do |request|
@@ -231,7 +261,7 @@ RSpec.describe "one connection" do
     context = server_config.new_context.user_key("orm").build
     server_config.force_new_edge_service.poll
     2.times { context.build }
-    expect(Array.new(sent.size) { sent.pop }).to eq(["userkey=orm", nil, "userkey=orm"])
+    expect(Array.new(sent.size) { sent.pop }).to eq(["userkey=orm", "userkey=orm"])
   ensure
     server_config.close
     server.close

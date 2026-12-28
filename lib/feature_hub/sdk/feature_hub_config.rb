@@ -26,6 +26,10 @@ module FeatureHub
       # abstract. A connection that has been closed is never opened again: the config makes another.
       def close; end
 
+      # Called once, before anything else, with the header of the user's current context, if this replaces a connection
+      # that was given one or there has been none until now. It makes no request, but the first has to have the header.
+      def carry_on(header); end
+
       # Called when a feature is asked for: only passive polling does anything
       def refresh_if_stale; end
 
@@ -60,11 +64,7 @@ module FeatureHub
         @repository.connection_ended(@connection, :environment_stale)
       end
 
-      # An error's message, to log
-      def error_text(error)
-        EdgeUrl.error_text(error, @api_keys)
-      end
-      private :notify_features, :notify_failed, :notify_stale, :error_text
+      private :notify_features, :notify_failed, :notify_stale
 
       # An application's own edge service need not be one of these. If it fails, the features held are used.
       def self.refresh(edge, logger = nil)
@@ -76,6 +76,9 @@ module FeatureHub
 
     # Who a server-evaluated key is for: the user of the first context that is built, or nobody if it has no user key
     class OneUser
+      # the header of the context as last built, for a connection made later; nil if there has been none
+      attr_accessor :header
+
       def initialize
         @lock = Mutex.new
         @known = false
@@ -339,7 +342,10 @@ module FeatureHub
 
         # an application's own repository need not know about connections
         @repository.new_connection if @repository.respond_to?(:new_connection)
-        @edge_service_provider.call(@repository, @api_keys, @edge_url, @logger)
+        edge_service = @edge_service_provider.call(@repository, @api_keys, @edge_url, @logger)
+        # nor need its own edge service be one of these
+        edge_service.carry_on(@one_user.header) if @one_user.header && edge_service.respond_to?(:carry_on)
+        edge_service
       end
 
       def create_polling_edge_provider(repo, api_keys, edge_url, logger)

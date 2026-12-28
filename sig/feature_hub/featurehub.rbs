@@ -379,6 +379,8 @@ module FeatureHub
 
       def refresh_if_stale: -> void
 
+      def carry_on: (String header) -> void
+
       def self.refresh: (untyped edge, ?untyped logger) -> void
     end
 
@@ -389,6 +391,8 @@ module FeatureHub
     end
 
     class OneUser
+      attr_accessor header: String?
+
       def initialize: () -> void
 
       def check: (String? user_key) -> void

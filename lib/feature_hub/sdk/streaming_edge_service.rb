@@ -2,6 +2,7 @@
 
 require "ld-eventsource"
 require "json"
+require "logger"
 require "monitor"
 require "concurrent-ruby"
 
@@ -19,6 +20,7 @@ module FeatureHub
         @sse_client = nil
         @stopped = false
         @closed = false
+        @context = nil
         # held to look at and change the client, but not to close it or notify the repository
         @client_lock = Monitor.new
         @extra_headers = ExtraHeaders.clean(headers)
@@ -28,7 +30,12 @@ module FeatureHub
         @sse_client.nil?
       end
 
+      def carry_on(header)
+        @context = header
+      end
+
       def poll
+        check_context(@context)
         @client_lock.synchronize { start_streaming unless @sse_client || @stopped || @closed }
       end
 
@@ -52,6 +59,7 @@ module FeatureHub
 
       def context_change(new_header)
         check_context(new_header)
+        @context = new_header
       end
 
       private
@@ -76,7 +84,8 @@ module FeatureHub
       def start_streaming
         @logger&.debug("streaming from #{EdgeUrl.server(@url)}")
         settings = ConnectionSettings.new(@logger)
-        options = settings.sse_options
+        # its own logger writes to standard output what the server says about an error; process_error logs instead
+        options = { logger: Logger.new(nil), **settings.sse_options }
         options[:headers] = @extra_headers unless @extra_headers.empty?
         backoff = settings.sse_backoff
         closed = @client_closed = Concurrent::Event.new
@@ -143,7 +152,13 @@ module FeatureHub
       # A 4xx means the key is not accepted, and asking again will not change that. The client retries anything else.
       def process_error(error)
         return if @closed
-        return unless error.is_a?(SSE::Errors::HTTPStatusError) && (400..499).cover?(error.status)
+
+        status = error.status if error.is_a?(SSE::Errors::HTTPStatusError)
+        unless (400..499).cover?(status)
+          problem = status ? "FeatureHub answered with status #{status}" : EdgeUrl.error_kind(error)
+          @logger&.warn("[featurehubsdk] the stream failed and will be tried again: #{problem}")
+          return
+        end
 
         fail_permanently("API key rejected with status #{error.status}")
       end

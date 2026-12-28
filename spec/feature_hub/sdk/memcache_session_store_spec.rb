@@ -416,7 +416,7 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       allow(client).to receive(:add).and_raise(Dalli::ValueOverMaxSize, "too large")
       expect { store.process_updates([ling], "streaming") }.not_to raise_error
       expect(client).to have_received(:add).once
-      expect(logger).to have_received(:error).with(/too large/)
+      expect(logger).to have_received(:error).with(/ValueOverMaxSize/)
     end
   end
 

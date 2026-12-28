@@ -55,6 +55,29 @@ RSpec.describe "a server-evaluated key" do
     expect(edge.requests.last.headers["x-featurehub"]).to eq("country=isaan,userkey=kwong")
   end
 
+  # one_user_enforced.afterwards, conformance: another-user-after-restart
+  { "closed" => lambda(&:close),
+    "closed, and asked for another connection" => lambda do |config|
+      config.close
+      config.force_new_edge_service
+    end,
+    "reconnected" => lambda(&:force_new_edge_service) }.each do |how, change|
+    it "is still for the same user once the config is #{how}" do
+      context.user_key("kwong").attribute_value("plan", "free").build
+      held = config.repository.extract_feature_state
+      repository = config.repository
+      change.call(config)
+      requests = edge.requests.size
+      ["sirilak", nil].each { |other| expect { context.user_key(other).build }.to refused }
+      expect([edge.requests.size, repository.extract_feature_state]).to eq([requests, held])
+      expect { context.attribute_value("plan", "paid").build }.not_to raise_error
+      other = FeatureHub::Sdk::FeatureHubConfig.new(edge.url, [key])
+      other.use_polling_edge_service(30)
+      expect { other.new_context.user_key("sirilak").build }.not_to raise_error
+      other.close
+    end
+  end
+
   it "does not take a config that has only connected to have a user" do
     config.init
     expect { context.user_key("kwong").build }.not_to raise_error

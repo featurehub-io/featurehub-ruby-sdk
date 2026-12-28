@@ -76,6 +76,10 @@ module FeatureHub
         wait_while { |closed| fetch_newest(last_request, closed) }
       end
 
+      def carry_on(header)
+        use_context(header)
+      end
+
       def current_context?(header)
         @context_lock.synchronize { header == @context.to_s }
       end
@@ -102,7 +106,7 @@ module FeatureHub
         Thread.new do
           yield closed
         rescue StandardError => e
-          @logger&.error("featurehub: unable to fetch the features of a context: #{error_text(e)}")
+          @logger&.error("featurehub: unable to fetch the features of a context: #{EdgeUrl.error_kind(e)}")
         ensure
           finished.set
         end
@@ -246,14 +250,14 @@ module FeatureHub
           when 400..499 # the key is not accepted, and asking again will not change that
             rejected(resp.status, change)
           when 503 # dacha busy
-            @logger&.debug("featurehub: dacha is busy, trying again")
+            @logger&.debug("featurehub: dacha is busy (503), trying again")
           else
             @logger&.debug("featurehub: unknown error #{resp.status}") if resp.status != 304
           end
         rescue StandardError => e
           # we can get timeout errors for transient network failures, this should not prevent the
           # next poll from happening however
-          @logger&.error("featurehub: failed to connect or similar error #{error_text(e)}")
+          @logger&.error("featurehub: failed to connect or similar error #{EdgeUrl.error_kind(e)}")
         ensure
           request_ended(change)
         end

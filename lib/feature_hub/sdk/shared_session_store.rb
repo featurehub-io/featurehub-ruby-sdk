@@ -37,6 +37,8 @@ module FeatureHub
         # The features this process has, whether written or not, to restore a store that was emptied; nil until there
         # is a full set, from FeatureHub or the store
         @known_features = nil
+        # Until then, the newest of each feature that arrived alone
+        @singles = []
         # FeatureHub's features that could not be written: a refresh must not take them from the repository
         @unwritten = []
         # Features that could not be removed, as last seen: a stored copy that is no newer counts as not there
@@ -49,8 +51,10 @@ module FeatureHub
         @delivery = Monitor.new
         @closing = Concurrent::Event.new
         @connected = false
-        # Whether what FeatureHub sent before the first read has still to be written
+        # Whether what FeatureHub sent before the first read, or its first full set, has still to be written
         @reconciling = false
+        # Whether the store has been read, even if it had nothing
+        @first_read = false
         @read_only = config.read_only?
 
         refresh_timeout = @read_only ? options.read_only_refresh_timeout : options.refresh_timeout
@@ -94,6 +98,7 @@ module FeatureHub
 
       def process_update(feature, source)
         follow(source) do
+          @singles = merge_features(@singles, [feature]) if @known_features.nil?
           @known_features &&= merge_features(@known_features, [feature])
           @unremoved = without(@unremoved, [feature["id"]])
 
@@ -107,6 +112,7 @@ module FeatureHub
           seen = seen.select { |f| matching_ids(seen, feature).include?(f["id"]) }
           seen = merge_features(seen, [feature]) if feature["id"]
           @known_features &&= without(@known_features, matching_ids(@known_features, feature))
+          @singles = without(@singles, matching_ids(@singles, feature))
           @unwritten = without(@unwritten, matching_ids(@unwritten, feature))
 
           write([], seen) { |stored| matching_ids(stored, feature) }
@@ -183,7 +189,8 @@ module FeatureHub
 
       def refresh
         reconcile if @reconciling
-        check_for_updates
+        # what is stored is not to replace what FeatureHub sent, which is still to be written
+        check_for_updates unless @reconciling
       end
 
       # Loads the stored features if they are not the ones this process last saw. If none are stored, changes nothing.
@@ -201,7 +208,7 @@ module FeatureHub
         # a process that has had no full set is waiting for these, so it cannot be left to the timer
         Concurrent::ScheduledTask.execute(@backoff_timeout / 1000.0) { check_for_updates } unless @full_set
       rescue StandardError => e
-        @logger&.error("[featurehubsdk] unable to read features from #{name}: #{EdgeUrl.error_text(e)}")
+        @logger&.error("[featurehubsdk] unable to read features from #{name}: #{EdgeUrl.error_kind(e)}")
       end
 
       # A refresh in read-only mode. With no other source of features, there is nothing newer that these could replace.
@@ -236,31 +243,34 @@ module FeatureHub
           @known_features = features
           @unwritten = features
         end
-        # raises if it still cannot be read
-        stored, = read_changes
-        @reconciling = false
-        return if features.nil?
-
-        @last_features = stored if stored
-        write_full_set(features)
+        unless @first_read
+          # raises if it still cannot be read
+          stored, = read_changes
+          @first_read = true
+          # only once: what another process adds before this is written is not one that FeatureHub left out
+          @last_features = stored if stored && features
+        end
+        features ? write_full_set(features) : @reconciling = false
       rescue StandardError => e
-        @logger&.error("[featurehubsdk] unable to read features from #{name}: #{EdgeUrl.error_text(e)}")
+        @logger&.error("[featurehubsdk] unable to read features from #{name}: #{EdgeUrl.error_kind(e)}")
       end
 
       def write_full_set(features)
         removed_ids = ids_of(@last_features || []) - ids_of(features)
         # including any that could not be written, which are newer than those stored
-        removed = without(merge_features(@known_features || [], @last_features || []), ids_of(features))
+        had = @known_features || @singles
+        removed = without(merge_features(had, @last_features || []), ids_of(features))
         # one that was sent to this process, but could not be written, may have been stored by another since. A newer
         # copy of it has been made again, and is kept.
-        given_up = without(@known_features || [], ids_of(features))
-        known = ids_and_features(@known_features || [])
+        given_up = without(had, ids_of(features))
+        known = ids_and_features(had)
         @known_features = features.map { |feature| newest(feature, known[feature["id"]]) }
 
         @full_set = true
         @unwritten = []
         @unremoved = merge_features(without(@unremoved, ids_of(features)), given_up)
-        write(@known_features, removed) { removed_ids }
+        # if it gives up, the next operation tries again
+        @reconciling = false if write(@known_features, removed) { removed_ids }
       end
 
       # As in the repository, an older version does not replace a newer one, unless it has been renamed
@@ -322,7 +332,7 @@ module FeatureHub
       # Merges the incoming features into the stored ones, without those whose ids the block returns, given the
       # stored features. If another process writes in between, or there is an error, starts again from a new read.
       # If it gives up, what was not written is remembered, and so is what was not removed: the removed features, and
-      # any newer copies of them that it found.
+      # any newer copies of them that it found. Returns whether there is no point in trying it again.
       def write(incoming, removed = [])
         removing = lambda do |stored|
           ids = yield(stored)
@@ -335,7 +345,7 @@ module FeatureHub
           return if attempt.positive? && @closing.wait(@backoff_timeout / 1000.0)
 
           begin
-            return if attempt_write(incoming, &removing)
+            return true if attempt_write(incoming, &removing)
           rescue StandardError => e
             error = e
             break if permanent?(e)
@@ -346,8 +356,9 @@ module FeatureHub
         @unwritten = merge_features(@unwritten, incoming)
         @unremoved = merge_features(@unremoved, removed)
         attempts = error && permanent?(error) ? "" : " after #{@retry_update_count} attempts"
-        reason = ": #{EdgeUrl.error_text(error)}" if error
+        reason = ": #{EdgeUrl.error_kind(error)}" if error
         @logger&.error("[featurehubsdk] failed to update #{name}#{attempts}#{reason}")
+        !error.nil? && permanent?(error)
       end
 
       def attempt_write(incoming)

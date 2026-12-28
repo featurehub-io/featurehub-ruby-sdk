@@ -115,7 +115,7 @@ RSpec.shared_examples "a read-only store" do |write_commands, read_command|
     end
     store
     expect(repository).not_to be_ready
-    expect(logger).to have_received(:error).with(/unable to read features.*offline/)
+    expect(logger).to have_received(:error).with(/unable to read features.*IOError/)
     down = false
     refresh
     expect(repository).to be_ready

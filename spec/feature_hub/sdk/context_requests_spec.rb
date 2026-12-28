@@ -83,6 +83,21 @@ RSpec.describe "the requests of a server-evaluated context" do
         expect([sent.last, context.string("shop")]).to eq(["country=isaan"] * 2)
       end
 
+      # transport.replaced_connection.carry_on, conformance: replaced-connection-carries-on
+      it "have the user's current attributes from the first one of a new connection" do
+        answers["isaan"] << 200
+        context.country("isaan").build
+        answers["isaan"] << 200
+        before = sent.size
+        config.force_new_edge_service.poll
+        expect(sent.drop(before)).to eq(["country=isaan"])
+        expect([context.string("shop"), config.repository.ready?]).to eq(["country=isaan", true])
+        answers["bangkok"] << 200
+        context.country("bangkok").build
+        expect([sent.drop(before),
+                context.string("shop")]).to eq([%w[country=isaan country=bangkok], "country=bangkok"])
+      end
+
       it "need not wait for an earlier one, if the timer has already fetched the new attributes' features" do
         old = Thread.new { context.country("isaan").build }
         wait_until { sent.size == 2 }
@@ -157,6 +172,15 @@ RSpec.describe "the requests of a server-evaluated context" do
         expect([config.connection_failed?, events.size, sent.size]).to eq([true, 1, 3])
       end
     end
+  end
+
+  # providers.initialisation.first_request, conformance: first-request-has-context
+  it "are not made by reading a flag before there is a context" do
+    config.use_passive_polling_edge_service(30)
+    expect([context.string("shop"), config.feature("shop").string, edge.requests.size]).to eq([nil, nil, 0])
+    answers["isaan"] << 200
+    context.country("isaan").build
+    expect([sent, context.string("shop")]).to eq([["country=isaan"], "country=isaan"])
   end
 
   # conformance: transport-late-features

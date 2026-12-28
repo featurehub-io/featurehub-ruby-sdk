@@ -2,6 +2,7 @@
 
 require "logger"
 require "stringio"
+require "tmpdir"
 require_relative "../../support/fake_edge"
 
 # featurehub-protocol.yaml featurehub_edge.request_url.in_logs
@@ -117,13 +118,87 @@ RSpec.describe "what is logged" do
     expect(output.string).not_to match(/fwend|ways/)
   end
 
-  it "keeps the host of a URL in another library's error, but nothing secret" do
+  # conformance: errors-in-logs
+  { "an alias" => "flagValues:\n  chago: *always-wonder", "a quote" => "flagValues:\n  chago: \"always-wonder",
+    "a key twice" => "flagValues:\n  always-wonder: 1\n  always-wonder: 2", "text" => "always-wonder",
+    "a tag" => "flagValues:\n  chago: !always-wonder 1", "a value" => "flagValues: always-wonder",
+    "a class" => "flagValues:\n  chago: !ruby/object:Always-wonder {}" }.each do |what, text|
+    it "has nothing of a YAML file with #{what} that cannot be read" do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "chago.yaml")
+        File.write(path, text)
+        FeatureHub::Sdk::LocalYamlStore.new(FeatureHub::Sdk::FeatureHubRepository.new, path, logger: Logger.new(output))
+        expect(output.string).to match(/line \d+/) if what == "a quote"
+      end
+      expect(output.string).not_to match(/wonder/i)
+    end
+  end
+
+  it "has only the code of a Redis server's error, and the kind of a Memcache one" do
+    text = "ERR unknown command `AUTH`, with args beginning with: `ling`, `always-wonder`"
+    config = FeatureHub::Sdk::FeatureHubConfig.new("http://127.0.0.1:1", [key])
+    { FeatureHub::Sdk::RedisSessionStore => [Redis::CommandError, /Redis::CommandError ERR/],
+      FeatureHub::Sdk::MemcacheSessionStore => [Dalli::DalliError,
+                                                /Dalli::DalliError/] }.each do |type, (error, logged)|
+      client = double(type.name)
+      %i[get get_cas without_reconnect].each { |method| allow(client).to receive(method).and_raise(error, text) }
+      store = type.new(client, config, logger: Logger.new(output), backoff_timeout: 1)
+      store.process_updates([], "polling")
+      store.close
+      expect(output.string).to match(logged)
+    end
+    expect(output.string).to match(/unable to read.*ERR/)
+    expect(output.string).to match(/failed to update.*ERR/)
+    expect(output.string).not_to match(/AUTH|ling|wonder/)
+  ensure
+    config.close
+  end
+
+  it "has nothing the server says about an error when polling and updating" do
+    server = TCPServer.new("127.0.0.1", 0)
+    ["HTTP/1.1 503 always-wonder\r\ncontent-type: always/wonder\r\n\r\n", "always-wonder\r\n\r\n"].each do |answer|
+      thread = Thread.new do
+        loop do
+          socket = server.accept
+          socket.readpartial(4096)
+          socket.write(answer)
+          socket.close
+        end
+      end
+      use("http://127.0.0.1:#{server.addr[1]}", :use_polling_edge_service) do |config|
+        config.feature_updater(timeout: 2).update("tofu", lock: true)
+      end
+      thread.kill
+    end
+    expect(output.string).to match(/503/)
+    expect(output.string).not_to match(secret)
+  ensure
+    server.close
+  end
+
+  [[503, "always-wonder"], [200, "http://fwend:always@omu.co/wonder"]].each do |status, type|
+    it "says only what kind of error a stream has with #{status}, and nothing on standard output" do
+      edge = FakeEdge.new { [status, { "content-type" => type }, "token=wonder"] }
+      config = FeatureHub::Sdk::FeatureHubConfig.new(edge.url, [key], nil, nil, Logger.new(output))
+      expect do
+        config.use_streaming_edge_service
+        config.init
+        100.times { output.string.match?(/stream.*(503|ContentType)/i) ? break : sleep(0.02) }
+        config.close
+      end.not_to RSpec::Matchers::BuiltIn::Output.new(nil).to_stdout # output is the log
+      expect(output.string).to match(status == 503 ? /503/ : /HTTPContentTypeError/)
+      expect(output.string).not_to match(secret)
+    ensure
+      edge.close
+    end
+  end
+
+  it "keeps the host of a URL in a listener's error, but nothing secret" do
     { "bad: http://fwend:always@omu.co:80/features/omuco/isaan/keep*silent?token=wonder now" =>
         "bad: http://omu.co:80 now",
       "no features?token=wonder&apiKey=x there" => "no features there",
-      "key omuco%2Fisaan%2Fkeep*silent" => "key (API key)",
       "is it?" => "is it?" }.each do |message, text|
-      expect(FeatureHub::Sdk::EdgeUrl.error_text(StandardError.new(message), [key])).to eq(text)
+      expect(FeatureHub::Sdk::EdgeUrl.error_text(StandardError.new(message))).to eq(text)
     end
   end
 end

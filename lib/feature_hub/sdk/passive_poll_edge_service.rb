@@ -12,20 +12,14 @@ module FeatureHub
       end
 
       def poll
-        refresh_if_stale
+        request_if_stale
       end
 
       def refresh_if_stale
-        return unless stale?
+        # before there is a context, FeatureHub would evaluate the features for nobody
+        return if @requested_at.nil? && @context.nil? && @api_keys.none? { |key| key.include?("*") }
 
-        # one request at a time; those who waited for it find the features fresh
-        return unless enter_request_lock
-
-        begin
-          request if stale?
-        ensure
-          @request_lock.exit
-        end
+        request_if_stale
       end
 
       def update_interval(interval)
@@ -42,6 +36,19 @@ module FeatureHub
       end
 
       private
+
+      def request_if_stale
+        return unless stale?
+
+        # one request at a time; those who waited for it find the features fresh
+        return unless enter_request_lock
+
+        begin
+          request if stale?
+        ensure
+          @request_lock.exit
+        end
+      end
 
       # Waits for no longer than a request may take, as there can be several to wait for. Returns whether it is held.
       def enter_request_lock

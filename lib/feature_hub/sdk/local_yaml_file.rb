@@ -40,12 +40,14 @@ module FeatureHub
         data = {} if data.nil?
         values = data["flagValues"] if data.is_a?(Hash)
         values = {} if values.nil? && data.is_a?(Hash)
-        raise ArgumentError, "flagValues is not a map" unless values.is_a?(Hash)
+        return unreadable("flagValues is not a map") unless values.is_a?(Hash)
 
         values.transform_keys(&:to_s)
+      rescue Psych::SyntaxError => e
+        unreadable("#{e.class} at line #{e.line}")
       rescue StandardError => e
-        @logger&.error("[featurehubsdk] unable to read features from #{@path}: #{e.message}")
-        nil
+        # not its message, which can quote the file
+        unreadable(e.class)
       end
 
       # Changes when the file does; nil if there is no file
@@ -53,6 +55,13 @@ module FeatureHub
         stat = File.stat(@path)
         [stat.ftype, stat.mtime, stat.size]
       rescue SystemCallError
+        nil
+      end
+
+      private
+
+      def unreadable(reason)
+        @logger&.error("[featurehubsdk] unable to read features from #{@path}: #{reason}")
         nil
       end
     end

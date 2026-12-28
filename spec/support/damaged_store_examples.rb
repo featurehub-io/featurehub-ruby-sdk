@@ -124,6 +124,58 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
     end
   end
 
+  # redis_store.attach.on_error.first_write_given_up, conformance: store-first-write-given-up
+  describe "whose first write is given up" do
+    def refresh
+      store.send(:refresh)
+    end
+
+    %w[before while].each do |moment|
+      it "tries it again at each refresh, and loads nothing until then, for a set sent #{moment} it could be read" do
+        seed([ling, orm])
+        repair_writes = break_writes
+        repair_reads = break_reads if moment == "before"
+        repository.notify("features", [ling], "polling") if moment == "while"
+        store
+        repository.notify("features", [ling], "polling") if moment == "before"
+        repair_reads&.call
+        2.times { refresh }
+        expect([stored, held]).to eq([[ling, orm], %w[ling]])
+        seed([ling, orm, tofu])
+        repair_writes.call
+        2.times { refresh }
+        expect([stored.map { |f| f["id"] }.sort, held]).to eq([%w[ling tofu]] * 2)
+        empty.call
+        refresh
+        expect(stored).to be_nil
+      end
+    end
+
+    it "loads what is stored if only a single feature has arrived" do
+      seed([ling, orm])
+      break_writes
+      repair_reads = break_reads
+      store
+      repository.notify("feature", feature("ling", 5), "polling")
+      repair_reads.call
+      refresh
+      expect([held, repository.feature("ling_key").version]).to eq([%w[ling orm], 5])
+    end
+  end
+
+  # redis_store.on_update.before_a_full_set
+  it "keeps a single feature that came before the first full set, if it is newer" do
+    newer = feature("ling", 5)
+    store
+    repository.notify("feature", newer, "polling")
+    repository.notify("feature", tofu, "polling")
+    repository.notify("delete_feature", tofu, "polling")
+    expect(stored).to be_nil
+    repository.notify("features", [ling, tofu], "polling")
+    expect(repository.feature("ling_key").version).to eq(5)
+    expect(stored).to contain_exactly(newer, tofu)
+  end
+
   it "writes nothing more once it is closed, though it was never read" do
     seed([ling])
     repair = break_reads

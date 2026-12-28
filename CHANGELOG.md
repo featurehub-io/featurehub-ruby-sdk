@@ -48,6 +48,10 @@ single updates were mixed with the old features.
 the features if they are being fetched, and asks again if they could not be.
 - fix: `build` waits for no longer than `FEATUREHUB_POLLING_REQ_TIMEOUT` in all, and stops waiting when the config is
 closed. If the context is changed again meanwhile, it waits for the newest one's features.
+- fix: after `force_new_edge_service`, as in a web server's post-fork hook, the first request did not have the user's
+attributes, so features were those of nobody until a context was built again.
+- fix: with passive polling, reading a feature before the first context was built asked FeatureHub for nobody's features.
+It now makes no request.
 - fix: a context value that is not marked as UTF-8, as in a Rack header, is taken to be UTF-8.
 
 Redis and Memcache stores:
@@ -83,6 +87,9 @@ FeatureHub's features are written over it. If only some entries are damaged, the
 - fix: a stored copy of a feature could undo a change of its key or type.
 - fix: a change that could not be written to the store could be lost, or a removed feature could come back, when
 FeatureHub next sent every feature.
+- fix: if every feature that FeatureHub sent first could not be written to the store, the next refresh replaced them with
+the stored ones, and features that FeatureHub had removed stayed in the store. Each refresh now tries to write them again.
+- fix: a single feature that arrived before FeatureHub had sent every feature could be stored with an older version.
 - fix: a feature whose version is not a number made the whole update fail. It is now skipped, like one without a version.
 - fix: a process whose first update was a single feature could wait for `refresh_timeout` to load the stored features.
 
@@ -115,7 +122,9 @@ out as if there were no attribute.
 Connecting to FeatureHub:
 
 - fix: API keys, an Edge URL's query string, user and password, and a Redis or Memcache address's password could be in logs
-and in errors. They no longer are.
+and in errors. They no longer are. Of an error from a server, another library or a YAML file, only its kind is logged,
+with any status number, Redis error code or line number, as its text can repeat them.
+- problems with a stream go to the config's logger. `ld-eventsource` wrote them to standard output.
 - fix: polling with several API keys only sent the last one, so the other environments' features were missing.
 - an Edge URL can end in `/features`, which is not repeated, and a `#fragment` in it is ignored. `apiKey`, `contextSha`,
 `sdk_version` and `xfeaturehub` in its query string are not sent, as they are the SDK's own.

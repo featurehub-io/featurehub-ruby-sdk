@@ -8,7 +8,8 @@ RSpec.describe FeatureHub::Sdk::StreamingEdgeService do
   let(:streaming) { FeatureHub::Sdk::StreamingEdgeService.new(repo, ["api_key"], "url/") }
 
   before do
-    expect(SSE::Client).to receive(:new).with("url/features/api_key").and_yield(sse).and_return(sse)
+    expect(SSE::Client).to receive(:new).with("url/features/api_key",
+                                              logger: an_instance_of(Logger)).and_yield(sse).and_return(sse)
   end
 
   it "should notify the repository with the command and json data it is passed if it returns a 200" do

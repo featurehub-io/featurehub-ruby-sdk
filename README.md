@@ -160,6 +160,8 @@ end
 config.edge_service_provider(->(*args) { MyEdgeService.new(*args) })
 ```
 
+If you call `force_new_edge_service`, the new one is given the header of the context that was built last through `carry_on(header)`. Keep it, and send it with the first request.
+
 ### 3. Check readiness and request feature state
 
 ```ruby
@@ -534,7 +536,7 @@ A failure is not raised or tried again. If the outcome is `:unavailable`, `resul
 
 ## Using inside popular web servers
 
-Most popular web servers fork processes to handle traffic. Forking kills the Edge connection but preserves the cached repository. Call `force_new_edge_service.poll` in your framework's post-fork hook to create a new connection and start it:
+Most popular web servers fork processes to handle traffic. Forking kills the Edge connection but preserves the cached repository. Call `force_new_edge_service.poll` in your framework's post-fork hook to create a new connection and start it. Contexts you have already built carry on with the new connection:
 
 ```ruby
 config.force_new_edge_service.poll

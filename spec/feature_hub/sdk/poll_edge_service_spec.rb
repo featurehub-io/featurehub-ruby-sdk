@@ -35,7 +35,7 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
                                            {},
                                            hash_including("x-featurehub" => "blah"))
                                      .and_throw(Faraday::TimeoutError)
-        expect(logger).to receive(:error).with("featurehub: failed to connect or similar error uncaught throw Faraday::TimeoutError")
+        expect(logger).to receive(:error).with("featurehub: failed to connect or similar error UncaughtThrowError")
 
         expect(timer).to receive(:execute) # starts the next timer going
         expect(repo).not_to receive(:notify)

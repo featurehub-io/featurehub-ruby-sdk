@@ -43,20 +43,37 @@ module FeatureHub
         [base, join(*encode_invalid(query.to_s).split("&").reject { |part| own_parameter?(part) })]
       end
 
-      # An error's message without what must not be logged: of a URL only the server is left, as the rest can have a
-      # password, an API key, or an application's token
-      def error_text(error, api_keys = [])
-        # these quote what they were given, and can cut a secret short
+      # The message of an error in the application's own code, such as a listener, without what must not be logged: of a
+      # URL only the server is left, as the rest can have a password, an API key, or an application's token
+      def error_text(error)
+        return error_kind(error) if error.is_a?(URI::Error) || error.is_a?(JSON::ParserError)
+
+        text = ContextHeader.utf8(error.message.to_s).scrub
+        text.gsub(%r{([a-z][a-z0-9+.-]*://)(?:[^\s/]*@)?([^\s/?#"'<>]*)[^\s"'<>]*}i, '\1\2')
+            .gsub(/\?[^\s"'<>]*=[^\s"'<>]*/, "")
+            # an address without a scheme
+            .gsub(/[^\s"'<>]*:[^\s"'<>]*@/, "")
+      end
+
+      # What kind of error it is, to log. Not its message: that can repeat the URL, what a server said, or a part of a
+      # password or key that has been cut short.
+      def error_kind(error)
         return "the URL is not valid" if error.is_a?(URI::Error)
         return "FeatureHub's answer is not JSON" if error.is_a?(JSON::ParserError)
 
-        text = ContextHeader.utf8(error.message.to_s).scrub
-        text = text.gsub(%r{([a-z][a-z0-9+.-]*://)(?:[^\s/]*@)?([^\s/?#"'<>]*)[^\s"'<>]*}i, '\1\2')
-                   .gsub(/\?[^\s"'<>]*=[^\s"'<>]*/, "")
-                   # an address without a scheme
-                   .gsub(/[^\s"'<>]*:[^\s"'<>]*@/, "")
-        api_keys.flat_map { |key| [key, ContextHeader.encode_uri_component(key), key.gsub("/", "%2F")] }
-                .uniq.reduce(text) { |result, key| result.gsub(key, "(API key)") }
+        # another library's error is often made from a more useful one
+        errors = [error]
+        while (cause = errors.last.cause) && !errors.include?(cause)
+          errors << cause
+        end
+        errors.map { |e| [e.class.name, redis_code(e)].compact.join(" ") }.uniq.join(", from ")
+      end
+
+      # Such as ERR or WRONGPASS
+      def redis_code(error)
+        error.message.to_s.b[/\A[A-Z]+(?= )/] if error.class.ancestors.any? do |c|
+          c.name.to_s.end_with?("CommandError")
+        end
       end
 
       # Parses what FeatureHub sent. JSON's own error quotes some of it, and a server's error page can repeat the URL.

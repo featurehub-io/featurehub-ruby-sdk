@@ -77,7 +77,7 @@ module FeatureHub
         @logger&.debug("[featurehubsdk] update of #{key} was #{outcome} (#{response.status})")
         Result.new(outcome, response.status, outcome == :unavailable ? retry_after(response) : nil)
       rescue StandardError => e
-        @logger&.error("[featurehubsdk] unable to update #{key}: #{EdgeUrl.error_text(e, [@api_key])}")
+        @logger&.error("[featurehubsdk] unable to update #{key}: #{EdgeUrl.error_kind(e)}")
         Result.new(:failed, nil, nil)
       end
 
