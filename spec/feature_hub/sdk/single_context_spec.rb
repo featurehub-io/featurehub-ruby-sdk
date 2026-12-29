@@ -35,6 +35,31 @@ RSpec.describe "the features of a server-evaluated context" do
     raise "it did not happen"
   end
 
+  # conformance: already-running, for an SDK used directly
+  describe "with passive polling, once the interval has passed" do
+    before do
+      config.use_passive_polling_edge_service(30)
+      context.build
+      service = config.get_or_create_edge_service
+      service.instance_variable_set(:@requested_at, service.instance_variable_get(:@requested_at) - 31)
+    end
+
+    def sent
+      edge.requests.map { |request| request.headers["x-featurehub"] }
+    end
+
+    it "are fetched by one request when the attributes change and a feature is read" do
+      expect(context.country("bangkok").build.string("shop")).to eq("for country=bangkok")
+      expect(sent).to eq(%w[country=isaan country=bangkok])
+    end
+
+    it "are fetched by one request, with the current attributes, on a new connection" do
+      config.force_new_edge_service.poll
+      expect(context.string("shop")).to eq("for country=isaan")
+      expect(sent).to eq(%w[country=isaan country=isaan])
+    end
+  end
+
   %i[use_polling_edge_service use_passive_polling_edge_service].each do |use|
     describe "with #{use}" do
       before do
