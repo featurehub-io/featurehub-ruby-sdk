@@ -34,6 +34,8 @@ module FeatureHub
         @context_lock = Monitor.new
         # whether the features are those of the context
         @context_loaded = false
+        # the change of context whose features the repository is being given, if any
+        @giving = nil
         # changes whenever a request for the current context ends, however it ended
         @last_request = nil
         # how many requests have been started, and which of them the features held are from
@@ -70,6 +72,13 @@ module FeatureHub
       def context_change(new_header)
         changed = use_context(new_header)
         return if !changed && @context_loaded
+
+        # An application's own repository, which is being given features, is asking. A timer's request does not hold the
+        # request lock, and must not wait for it here: whoever holds it could be waiting for this.
+        if @context_lock.mon_owned?
+          return if @giving == @change || @stopped
+          return get_updates unless @request_lock.mon_owned?
+        end
 
         # none has ended yet for a new context
         last_request = changed ? nil : @last_request
@@ -302,7 +311,9 @@ module FeatureHub
           # if the context changed while waiting, another request is on its way for the new one
           return if superseded?(change, request)
 
-          used = notify_features("features", features, "polling", context, change: @repository_change)
+          used = giving(change) do
+            notify_features("features", features, "polling", context, change: @repository_change)
+          end
           # an application's own repository could have changed it
           return if !used || change != @change
 
@@ -311,6 +322,14 @@ module FeatureHub
           # only once the features are in use, or the server would keep replying that nothing has changed
           @etag = resp.headers["etag"]
         end
+      end
+
+      def giving(change)
+        before = @giving
+        @giving = change
+        yield
+      ensure
+        @giving = before
       end
 
       # The features of every environment (there is one for each API key) are together the full set

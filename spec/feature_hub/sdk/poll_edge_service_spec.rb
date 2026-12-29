@@ -230,11 +230,18 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
       it "does not keep an etag if the context changes as the features are applied" do
         replies(reply("[]", "ling"), reply("[]", "orm"))
         changer = nil
+        changing = Queue.new
+        allow(poller).to receive(:use_context).and_wrap_original do |original, header|
+          changing << header
+          original.call(header)
+        end
         allow(repo).to receive(:notify) do
           next if changer
 
+          changing.clear
           changer = Thread.new { poller.context_change("country=bangkok") }
-          sleep(0.1) # it has to wait for the features and etag of the old context
+          # it has to wait for the features and etag of the old context
+          expect([changing.pop(timeout: 5), changer.join(0.1)]).to eq(["country=bangkok", nil])
         end
         poller.context_change("country=isaan")
         changer.join
@@ -254,6 +261,45 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
         poller.context_change("country=isaan")
         expect(sent).to eq([nil, nil])
         expect(poller.etag).to eq("orm")
+      end
+
+      # by a context's request, and by the timer's
+      %i[build timer].each do |how|
+        def arrive(how)
+          return poller.context_change("country=isaan") if how == :build
+
+          poller.carry_on("country=isaan")
+          poller.send(:get_updates)
+        end
+
+        it "makes no request for a context whose features a repository is being given: #{how}" do
+          replies(*Array.new(5) { |i| reply("[]", "ling #{i}") })
+          given = 0
+          allow(repo).to receive(:notify) do
+            given += 1
+            poller.context_change("country=isaan") if given < 5
+          end
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          arrive(how)
+          expect([sent, given, poller.etag]).to eq([[nil], 1, "ling 0"])
+          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 3
+        end
+
+        it "makes one if the repository has changed the context, or changed it back: #{how}" do
+          replies(*Array.new(5) { |i| reply("[]", "ling #{i}") })
+          changes = ["country=isaan", "country=bangkok"]
+          allow(repo).to receive(:notify) { poller.context_change(changes.pop) if changes.any? }
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          arrive(how)
+          expect([sent, poller.etag]).to eq([[nil, nil, nil], "ling 2"])
+          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 3
+        end
+      end
+
+      it "makes one if the last request for the context failed" do
+        replies(reply("", nil, 503), reply("[]", "orm"))
+        2.times { poller.context_change("country=isaan") }
+        expect([sent.size, poller.etag]).to eq([2, "orm"])
       end
 
       it "drops a reply for a context that has since changed" do

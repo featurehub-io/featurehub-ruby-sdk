@@ -5,7 +5,8 @@ require "json"
 # The conformance suite of featurehub-sdk-docs specs/rollout-strategies.yaml. The fixture is a copy of the one there
 # (specs/fixtures/typescript_golden.json), and must stay identical to it.
 RSpec.describe "rollout strategies conformance" do
-  fixture = JSON.parse(File.read(File.expand_path("../../../fixtures/typescript_golden.json", __dir__)))
+  fixture = JSON.parse(File.read(File.expand_path("../../../fixtures/typescript_golden.json", __dir__),
+                                 encoding: "UTF-8"))
 
   def evaluate(strategies, attributes, feature_id)
     context = FeatureHub::Sdk::ClientContext.new(nil, attributes)
@@ -68,6 +69,10 @@ RSpec.describe "rollout strategies conformance" do
    ['^\u0041$', "A", true], ['^\x41$', "A", true], ['^\c$', '\\c', true], ['^[\c]$', "\\", true],
    ['(?<a>m)[\k]', "mk", false], ['(?<a>m)\k<b>', "mm", false], ["(?<a>m)\\k'a'", "mm", false],
    ['(?<$>a)\k<$>', "aa", true], ["(?<$>a)$", "ab", false], ['(?<a$b>x)\k<a$b>$', "xx", true],
+   ['(?<\u0061>a)\k<\u0061>', "aa", true], ['(?<\u{61}>a)\k<a>', "aa", true], ['(?<a>a)\k<\u{0061}>$', "ab", false],
+   ['(?<a\u0024>a)\k<a$>', "aa", true], ['(?<\ud835\udc9c>a)\k<\u{1d49c}>', "aa", true],
+   ['(?<\u0031>a)', "a", false], ['(?<\u{110000}>a)', "a", false], ['(?<\ud835>a)', "a", false],
+   ['(?<a\u002d>a)', "a", false], ['(?<a>a)\k<\u0062>', "aa", false], ['^\k<\u0061>$', "k<a>", true],
    ['^[\c_]$', "\x1f", true], ['^[\c_]$', "_", false], ['^[\c0]$', "\x10", true], ['^[\c9-\c_]$', "\x1a", true],
    ['^[\c!]$', "\\", true], ['\c0', '\c0', true], ['^[\cA]$', "\x01", true]]
     .each do |pattern, text, result|

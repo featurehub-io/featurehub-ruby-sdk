@@ -933,7 +933,8 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       broken = true
       %i[add set_cas].each do |command|
         allow(client).to receive(command).and_wrap_original do |original, *args, **options, &block|
-          raise Dalli::NetworkError, "kohn kaen is offline" if broken
+          # Dalli's set, with which these tests seed the store, is a set_cas with 0
+          raise Dalli::NetworkError, "kohn kaen is offline" if broken && args[2] != 0
 
           original.call(*args, **options, &block)
         end

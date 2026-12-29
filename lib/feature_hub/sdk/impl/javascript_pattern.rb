@@ -30,10 +30,13 @@ module FeatureHub
 
         # \k is the letter k unless the pattern has a group with a name
         NAMED_GROUP = /\A(?:\\.|\[(?:\\.|[^\]\\])*\]|(?!\(\?<[^=!])[^\\\[])*\(\?<[^=!]/m
-        NAMED_REFERENCE = /\\k<[[:alpha:]_$][[:word:]$]*>/
 
-        # Its name can have a $
-        GROUP_HEADER = /\(\?<[[:alpha:]_$][[:word:]$]*>/
+        # A group's name can have a $, and any of it can be written as an escape, which Ruby does not take
+        NAME = /[[:alpha:]_$][[:word:]$]*/
+        NAME_ESCAPE = /\\u(?:\h{4}|\{\h+\})/
+        WRITTEN_NAME = /<(?:[[:word:]$]|#{NAME_ESCAPE})+>/
+        NAMED_REFERENCE = /\\k#{WRITTEN_NAME}/
+        GROUP_HEADER = /\(\?#{WRITTEN_NAME}/
         # A control character, inside a class only
         CLASS_CONTROL = /\\c[0-9_]/
 
@@ -77,13 +80,41 @@ module FeatureHub
           raise RegexpError, "invalid group" if @scanner.check(/\(\?(?!:|=|!|<)/)
 
           header = @scanner.scan(GROUP_HEADER)
-          return header if header
+          return with_plain_name(header) if header
 
-          token = (@scanner.scan(NAMED_REFERENCE) if @named_groups) || @scanner.scan(ESCAPE) || @scanner.getch
+          reference = @scanner.scan(NAMED_REFERENCE) if @named_groups
+          return with_plain_name(reference) if reference
+
+          token = @scanner.scan(ESCAPE) || @scanner.getch
           # {,2} is a quantifier in Ruby
           return "\\{" if token == "{"
 
           OUTSIDE[token] || plain(token)
+        end
+
+        # A group's start, or a reference to one, with the escapes in its name as the characters they are
+        def with_plain_name(token)
+          start, name = token.delete_suffix(">").split("<", 2)
+          units = name.scan(/#{NAME_ESCAPE}|./m).map do |part|
+            part.length > 1 ? part.delete("\\\\u{}").hex : part.ord
+          end
+          raise RegexpError, "invalid group name" if units.any? { |unit| unit > 0x10ffff }
+
+          name = joined(units).pack("U*")
+          raise RegexpError, "invalid group name" unless name.valid_encoding? && name.match?(/\A#{NAME}\z/)
+
+          "#{start}<#{name}>"
+        end
+
+        # A character beyond \uffff can be written as two escapes
+        def joined(units)
+          units.each_with_object([]) do |unit, result|
+            result << if (0xdc00..0xdfff).cover?(unit) && (0xd800..0xdbff).cover?(result.last)
+                        (0x10000 + ((result.pop - 0xd800) << 10) + (unit - 0xdc00))
+                      else
+                        unit
+                      end
+          end
         end
 
         def char_class

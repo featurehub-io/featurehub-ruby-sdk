@@ -400,17 +400,24 @@ RSpec.describe "the requests of a server-evaluated context" do
 
     it "are never resolved as those of the new attributes, while they change" do
       context.country("isaan").build
-      finished = false
-      late = Thread.new do
-        receivers.last(3).each { |receiver| receiver.notify("features", [shop(receiver.context)]) } until finished
+      all = receivers
+      deliver = lambda do
+        all.last(3).count { |receiver| receiver.notify("features", [shop(receiver.context)]) || true }
+      end
+      racing = []
+      # features arrive before each change, while it happens, and for every other one, before the first read as well
+      allow(repository).to receive(:context_changed).and_wrap_original do |original, *args|
+        Thread.new(&deliver).join
+        racing << Thread.new(&deliver)
+        original.call(*args)
+        racing.last.join if racing.size.even?
       end
       wrong = Array.new(500) do |i|
         name = i.even? ? "bangkok" : "isaan"
         read = context.country(name).build.string("shop")
         [name, read] unless [nil, "country=#{name}"].include?(read)
       end
-      finished = true
-      late.join
+      expect(racing.map(&:value)).to have_attributes(size: 500).and all(be_positive)
       expect(wrong.compact).to eq([])
     end
   end

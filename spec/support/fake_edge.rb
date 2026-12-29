@@ -19,7 +19,8 @@ class FakeEdge
     @answer = answer
     @requests = []
     @server = TCPServer.new("127.0.0.1", 0)
-    @thread = Thread.new { loop { Thread.new(@server.accept) { |socket| serve(socket) } } }
+    @handlers = []
+    @thread = Thread.new { loop { @handlers << Thread.new(@server.accept) { |socket| serve(socket) } } }
     @thread.report_on_exception = false
   end
 
@@ -29,7 +30,10 @@ class FakeEdge
 
   def close
     @thread.kill
+    @thread.join
     @server.close
+    # one can still be waiting to answer
+    @handlers.each(&:kill).each(&:join)
   end
 
   private

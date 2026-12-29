@@ -77,9 +77,15 @@ RSpec.describe "one connection" do
       config.use_polling_edge_service(30)
       old = config.get_or_create_edge_service
       replacing = nil
+      detaching = Queue.new
+      allow(config.repository).to receive(:connection_detached).and_wrap_original do |original|
+        detaching << true
+        original.call
+      end
       allow(config.repository).to receive(:load_for).and_wrap_original do |original, *args, &block|
         before = config.repository.connection
         replacing = Thread.new { config.force_new_edge_service }
+        expect(detaching.pop(timeout: 5)).to be(true)
         expect([replacing.join(0.1), config.repository.connection]).to eq([nil, before])
         original.call(*args, &block)
       end

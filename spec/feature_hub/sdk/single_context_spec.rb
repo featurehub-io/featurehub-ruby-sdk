@@ -51,9 +51,12 @@ RSpec.describe "the features of a server-evaluated context" do
         expect(config.repository).not_to be_ready
         expect(building.join(0.1)).to be_nil
         answer[:gate] << true
-        building.join
+        expect(building.join(5)).to be(building)
         expect(config.repository).to be_ready
         expect(context.string("shop")).to eq("for country=bangkok")
+      ensure
+        answer[:gate] << true
+        building.join(5)
       end
 
       [503, 403].each do |status|

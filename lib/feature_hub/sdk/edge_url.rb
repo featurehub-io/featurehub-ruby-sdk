@@ -49,7 +49,11 @@ module FeatureHub
         return error_kind(error) if error.is_a?(URI::Error) || error.is_a?(JSON::ParserError)
 
         text = ContextHeader.utf8(error.message.to_s).scrub
-        text.gsub(%r{([a-z][a-z0-9+.-]*://)(?:[^\s/]*@)?([^\s/?#"'<>]*)[^\s"'<>]*}i, '\1\2')
+        # an @ after what looks like the server, or a port that is not a number, means that it can have a password
+        text.gsub(%r{([a-z][a-z0-9+.-]*://)(?:[^\s/?#]*@)?([^\s/?#"'<>]*)([^\s"'<>]*)}i) do
+          scheme, server, rest = Regexp.last_match.captures
+          rest.include?("@") || !server.match?(/\A(?:\[[\h:.]*\]|[^:]*)(?::\d*)?\z/) ? scheme : "#{scheme}#{server}"
+        end
             .gsub(/\?[^\s"'<>]*=[^\s"'<>]*/, "")
             # an address without a scheme
             .gsub(/[^\s"'<>]*:[^\s"'<>]*@/, "")

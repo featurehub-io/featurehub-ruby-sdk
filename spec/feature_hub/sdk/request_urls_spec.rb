@@ -8,7 +8,7 @@ require_relative "../../support/fake_edge"
 # (specs/fixtures/request_urls.json), and must stay identical to it. Its snapshot entries are for a client this SDK
 # does not have.
 RSpec.describe "the URLs every SDK sends" do
-  fixture = JSON.parse(File.read(File.expand_path("../../fixtures/request_urls.json", __dir__)))
+  fixture = JSON.parse(File.read(File.expand_path("../../fixtures/request_urls.json", __dir__), encoding: "UTF-8"))
 
   include EnvironmentHelper
 

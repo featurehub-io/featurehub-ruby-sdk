@@ -41,8 +41,18 @@ RSpec.describe "what is logged" do
       edge.close
     end
 
+    it "nor has anything with #{mode}, if the URL has no http://" do
+      errors = ["omu.co/?token=wonder", "fwend:always@127.0.0.1", "fwend:always@127.0.0.1:1/?token=wonder"].map do |url|
+        use(url, mode)
+      rescue StandardError => e
+        e.full_message(highlight: false)
+      end
+      expect([output.string, *errors].join).not_to match(secret)
+    end
+
     it "nor has an error with #{mode}, if the URL is not valid" do
-      ["http://fwend:always@omu co/?token=wonder", "http://fwend:always@[/?token=wonder"].each do |url|
+      ["http://fwend:always@omu co/?token=wonder", "http://fwend:always@[/?token=wonder",
+       "http://fwend:always/path?token=wonder"].each do |url|
         expect { use(url, mode) }.to raise_error(URI::Error) { |error|
           expect(error.full_message(highlight: false).lines.first).to match(/Edge URL is not valid/)
           expect([error.message, error.cause&.message].join).not_to match(secret)
@@ -270,6 +280,17 @@ RSpec.describe "what is logged" do
     { "bad: http://fwend:always@omu.co:80/features/omuco/isaan/keep*silent?token=wonder now" =>
         "bad: http://omu.co:80 now",
       "no features?token=wonder&apiKey=x there" => "no features there",
+      # the first @ is in the query, or the password has a character that ends the server's name
+      "bad: https://omu.co?contact=user@tofu.co&token=wonder now" => "bad: https:// now",
+      "bad: https://omu.co/features?contact=user@tofu.co&token=wonder now" => "bad: https:// now",
+      "bad: https://omu.co#user@tofu.co&token=wonder now" => "bad: https:// now",
+      "bad: redis://fwend:won?der@omu.co now" => "bad: redis:// now",
+      "bad: redis://fwend:won/der@omu.co now" => "bad: redis:// now",
+      "bad: redis://fwend:won@d#er@omu.co now" => "bad: redis:// now",
+      "bad: redis://fwend:won@der@omu.co now" => "bad: redis://omu.co now",
+      "bad: https://fwend:won/der now" => "bad: https:// now",
+      "bad: https://[::1]:80/?token=wonder now" => "bad: https://[::1]:80 now",
+      "bad: https://omu.co?token=wonder now" => "bad: https://omu.co now",
       "is it?" => "is it?" }.each do |message, text|
       expect(FeatureHub::Sdk::EdgeUrl.error_text(StandardError.new(message))).to eq(text)
     end
