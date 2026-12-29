@@ -378,7 +378,7 @@ repository.value("SUBMIT_COLOR_BUTTON")   # => "green"
 
 The file path defaults to the `FEATUREHUB_LOCAL_YAML` environment variable, or `featurehub-features.yaml`. Complex values (hashes, arrays) are serialised to a JSON string and stored as a `JSON` feature type. Pass `logger:` to be told why a file could not be read.
 
-If you also connect to FeatureHub, its features replace those from the file when they arrive. A `LocalYamlStore` created after that is ignored, with a warning in the log. To override FeatureHub's features, use `LocalYamlValueInterceptor`.
+If you also connect to FeatureHub, its features replace those from the file when they arrive. A `LocalYamlStore` created after that is ignored, with a warning in the log. If the features came from Redis or Memcache because FeatureHub could not be reached, though, a `LocalYamlStore` created later replaces them until FeatureHub answers or the stored features change, so create it before the shared store. To override FeatureHub's features, use `LocalYamlValueInterceptor`.
 
 ## Caching feature state in Redis
 

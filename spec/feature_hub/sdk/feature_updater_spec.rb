@@ -53,9 +53,11 @@ RSpec.describe FeatureHub::Sdk::FeatureUpdater do
   end
 
   it "says when to try again" do
-    { "7" => 7, (Time.now + 60).httpdate => be_between(58, 60), "soon" => nil }.each do |header, expected|
+    now = Time.at(1_798_416_000)
+    allow(Time).to receive(:now).and_return(now)
+    { "7" => 7, (now + 60).httpdate => 60, "soon" => nil }.each do |header, expected|
       reply[:with] = [503, { "retry-after" => header }, ""]
-      expect(updater.update("fiona", lock: true).retry_after).to match(expected)
+      expect(updater.update("fiona", lock: true).retry_after).to eq(expected)
     end
   end
 

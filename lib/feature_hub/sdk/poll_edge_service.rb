@@ -36,6 +36,9 @@ module FeatureHub
         @context_loaded = false
         # changes whenever a request for the current context ends, however it ended
         @last_request = nil
+        # how many requests have been started, and which of them the features held are from
+        @started = 0
+        @answered = 0
         # held while fetching a context's features, or starting to poll
         @request_lock = Monitor.new
         # an event for each caller waiting for a context's features, set when it need not wait any longer
@@ -177,7 +180,7 @@ module FeatureHub
 
           @logger&.debug("starting polling #{EdgeUrl.server(@edge_url)}")
           @task = Concurrent::TimerTask.new(execution_interval: @interval, run_now: false) do
-            get_updates unless @cancel
+            get_updates(already_closed: false) unless @cancel
           end
           true
         end
@@ -201,13 +204,17 @@ module FeatureHub
       end
 
       # Stops polling for good because of the answer to this context's request. Returns false, having changed nothing,
-      # if the context has changed since: the new one's request is still made, and finds out for itself.
-      def stop_for(change)
+      # if the context has changed since: the new one's request is still made, and finds out for itself. The repository
+      # is told of a change first, so it is asked too.
+      def stop_for(change, request)
         @context_lock.synchronize do
-          return false if change != @change
+          return false if superseded?(change, request)
 
-          @task_lock.synchronize { @stopped = true }
-          yield if block_given?
+          stopped = while_current(@context, change: @repository_change) do
+            @task_lock.synchronize { @stopped = true }
+            yield if block_given?
+          end
+          return false unless stopped
         end
         shutdown_task
         true
@@ -222,10 +229,16 @@ module FeatureHub
         task&.shutdown
       end
 
-      # rubocop:disable Naming/AccessorMethodName
-      def get_updates
-        context, change, etag, url = @context_lock.synchronize { [@context, @change, @etag, determine_request_url] }
-        already_closed = @cancel
+      # Whether the context has changed since the request, or a later one has been answered already: the timer's and a
+      # context's can be made at the same time
+      def superseded?(change, request)
+        change != @change || request < @answered
+      end
+
+      def get_updates(already_closed: @cancel)
+        context, change, etag, url, request = @context_lock.synchronize do
+          [@context, @change, @etag, determine_request_url, @started += 1]
+        end
         headers = {
           accept: "application/json",
           "X-SDK": "Ruby",
@@ -243,12 +256,12 @@ module FeatureHub
 
           case resp.status
           when 200
-            success(resp, context, change)
+            success(resp, context, change, request)
           when 236
-            success(resp, context, change)
-            notify_stale if stop_for(change) && !@cancel
+            success(resp, context, change, request)
+            notify_stale if stop_for(change, request) && !@cancel
           when 400..499 # the key is not accepted, and asking again will not change that
-            rejected(resp.status, change)
+            rejected(resp.status, change, request)
           when 503 # dacha busy
             @logger&.debug("featurehub: dacha is busy (503), trying again")
           else
@@ -263,8 +276,6 @@ module FeatureHub
         end
       end
 
-      # rubocop:enable Naming/AccessorMethodName
-
       # Whoever is waiting is waiting for the current context, so it need not wait any longer, whichever thread asked
       def request_ended(change)
         @context_lock.synchronize do
@@ -275,27 +286,28 @@ module FeatureHub
         end
       end
 
-      def rejected(status, change)
+      def rejected(status, change, request)
         closed = @cancel
         # before telling listeners, who may ask for features
-        return unless stop_for(change) { @cancel = true }
+        return unless stop_for(change, request) { @cancel = true }
 
         @logger&.error("featurehub: API key rejected with status #{status}, stopping polling")
         # if closed, it is no longer the repository's connection
         notify_failed("failed", "polling") unless closed
       end
 
-      def success(resp, context, change)
+      def success(resp, context, change, request)
         features = features_of(EdgeUrl.parse_json(resp.body))
         @context_lock.synchronize do
-          # the context changed while waiting, so another request is on its way for the new one
-          return if change != @change
+          # if the context changed while waiting, another request is on its way for the new one
+          return if superseded?(change, request)
 
           used = notify_features("features", features, "polling", context, change: @repository_change)
           # an application's own repository could have changed it
           return if !used || change != @change
 
           @context_loaded = true
+          @answered = request
           # only once the features are in use, or the server would keep replying that nothing has changed
           @etag = resp.headers["etag"]
         end

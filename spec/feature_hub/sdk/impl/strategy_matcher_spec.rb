@@ -274,4 +274,18 @@ RSpec.describe FeatureHub::Sdk::Impl::StrategyMatcher do
     end
     equals("INCLUDES", ["1.2.3-0a.1"], "1.2.3-0a.1", true)
   end
+
+  # what node-semver 7.8.1 says of each
+  it "ignores a version range with a number that is too large, or whose end would be" do
+    @field_type = "SEMANTIC_VERSION"
+    max = (2**53) - 1
+    ["^#{max + 1}.0.0", "^#{max}.0.0", "#{max}.x", "1.2.3 || #{max + 1}.0.0"].each do |range|
+      ["#{max + 1}.0.0", "#{max}.0.0", "1.2.3"].each do |supplied|
+        equals("INCLUDES", [range], supplied, false)
+        equals("EXCLUDES", [range], supplied, true)
+      end
+    end
+    equals("INCLUDES", [">=#{max}.0.0"], "#{max}.0.0", true)
+    equals("EQUALS", ["#{max + 1}.0.0"], "#{max + 1}.0.0", true)
+  end
 end

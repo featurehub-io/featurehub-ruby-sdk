@@ -199,7 +199,8 @@ RSpec.describe "connecting to FeatureHub" do
           # init has decided to make a request
           if building.nil?
             building = Thread.new { config.new_context.user_key("orm").build }
-            building.join(0.3)
+            # it then waits, as this thread is making a request
+            wait_until { service.current_context?("userkey=orm") }
           end
           original.call
         end

@@ -97,6 +97,36 @@ RSpec.describe "one connection" do
     end
   end
 
+  # An application's own edge service, which can go on giving a receiver what arrives
+  describe "that is an application's own" do
+    let(:receiver) { config.repository.receiver_for("") }
+
+    before do
+      config.edge_service_provider(FeatureHub::Sdk::EdgeService.method(:new))
+      config.init
+      receiver.notify("features", JSON.parse(features), "own")
+    end
+
+    { "the config is closed" => :close,
+      "its connection is closed" => :close_edge,
+      "its provider is replaced" => lambda { |config|
+        config.edge_service_provider(FeatureHub::Sdk::EdgeService.method(:new))
+      } }.each do |name, detach|
+      it "changes nothing once #{name}" do
+        repository = config.repository
+        detach.is_a?(Symbol) ? config.public_send(detach) : detach.call(config)
+        aggregate_failures do
+          expect(receiver.notify("features", [], "own")).to be(false)
+          expect(receiver.notify("failed", nil, "own")).to be(false)
+          expect(receiver.mark_environment_stale).to be(false)
+          expect(receiver).not_to be_current
+          expect(repository.extract_feature_state).to eq(JSON.parse(features))
+          expect([repository.ready?, repository.connection_failed?]).to eq([true, false])
+        end
+      end
+    end
+  end
+
   # Makes the gap between a check and what it guards wide enough for every thread to be in it
   def slow_down(type)
     allow(type).to receive(:new).and_wrap_original do |original, *args, **options, &block|

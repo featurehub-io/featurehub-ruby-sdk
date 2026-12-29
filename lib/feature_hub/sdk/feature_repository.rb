@@ -62,6 +62,9 @@ module FeatureHub
 
       def notify(status, data, source = "unknown")
         @update_lock.synchronize do
+          # before anything says that the features held are the current context's
+          next if full_set?(status, data) && too_late?(source)
+
           # it does not say whose the features are, so they are the current context's
           if full_set?(status, data) && @awaiting && ![nil, :changing].include?(@loaded_for)
             load_for(@current_context) { apply_update(status, data, source) }
@@ -183,6 +186,25 @@ module FeatureHub
           @change += 1
           @connection_events = []
           @current_context = ""
+        end
+      end
+
+      # Called when a connection is about to be closed. Nothing more is accepted from it, but what it gave is kept.
+      def connection_detached
+        @update_lock.synchronize do
+          @connection += 1
+          @change += 1
+        end
+      end
+
+      # Runs the block, during which nothing here can change, if this context and connection are the current ones.
+      # Returns whether they are.
+      def while_current(header, change: @change, connection: @connection)
+        @update_lock.synchronize do
+          return false unless current_context?(header) && change == @change && connection == @connection
+
+          yield
+          true
         end
       end
 
@@ -320,7 +342,7 @@ module FeatureHub
           return
         end
 
-        return if data.nil? || (status.to_sym == :features && too_late?(source))
+        return if data.nil?
 
         @revision += 1
         case status.to_sym

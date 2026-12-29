@@ -140,15 +140,20 @@ RSpec.describe "the features of a server-evaluated context" do
       end
     end
 
-    it "are never the old ones, if the new arrive just after those were read" do
+    it "are never the old ones, if the new arrive just after those were found to be the old attributes'" do
       context.build
       replace("isaan")
       context.country("bangkok").build
-      after_reading { replace("bangkok", version: 2) }
-      # reading the version takes the state only once
-      expect(context.feature("shop").version).to eq(-1).or eq(2)
-      replace("bangkok", version: 2)
+      found = []
+      allow(repository).to receive(:loaded_for?).and_wrap_original do |original, header|
+        original.call(header).tap do |loaded|
+          found << loaded
+          replace("bangkok", version: 2) if found.size == 1
+        end
+      end
+      # there was nothing for it to read the first time, so it looks again
       expect(context.feature("shop").version).to eq(2)
+      expect(found.first(2)).to eq([false, true])
     end
 
     it "are the new ones, if the attributes change and theirs arrive just after the old were read" do

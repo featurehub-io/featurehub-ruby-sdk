@@ -185,6 +185,8 @@ module FeatureHub
       def start_timer(refresh_timeout)
         @task = Concurrent::TimerTask.new(execution_interval: refresh_timeout, run_now: false) { refresh }
         @task.execute
+        # it could have been closed while the constructor was reading, when there was no timer to stop
+        @task.shutdown if @closing.set?
       end
 
       def refresh

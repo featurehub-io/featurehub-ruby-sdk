@@ -64,7 +64,18 @@ module FeatureHub
         @repository.connection_ended(@connection, :environment_stale)
       end
 
-      private :notify_features, :notify_failed, :notify_stale
+      # Runs the block if this context is the repository's current one too, and this its connection. Neither can change
+      # meanwhile. Returns whether it did.
+      def while_current(context, change: nil, &)
+        unless @repository.respond_to?(:while_current)
+          yield
+          return true
+        end
+
+        @repository.while_current(context.to_s, **{ change: change, connection: @connection }.compact, &)
+      end
+
+      private :notify_features, :notify_failed, :notify_stale, :while_current
 
       # An application's own edge service need not be one of these. If it fails, the features held are used.
       def self.refresh(edge, logger = nil)
@@ -293,13 +304,14 @@ module FeatureHub
       end
 
       def close
+        # first, as the repository has to be told
+        close_edge
+      ensure
         unless @repository.nil?
           @logger&.info("[featurehubsdk] repository now closed")
           @repository.close
           @repository = nil
         end
-
-        close_edge
       end
 
       def close_edge
@@ -333,6 +345,8 @@ module FeatureHub
         @edge_lock.synchronize do
           edge_service = @edge_service
           @edge_service = nil
+          # what it is still receiving, or an application's own does after it is closed, is too late
+          @repository.connection_detached if edge_service && @repository.respond_to?(:connection_detached)
           edge_service
         end
       end

@@ -225,6 +225,16 @@ module FeatureHub
       def loaded_for?: (String header) -> bool
 
       def context_changed: (String header) -> void
+
+      def connection_failed?: -> bool
+
+      def environment_stale?: -> bool
+
+      def mark_environment_stale: -> void
+
+      def new_connection: -> void
+
+      def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
     end
 
     class ContextReceiver
@@ -281,6 +291,10 @@ module FeatureHub
       def mark_environment_stale: -> void
 
       def new_connection: -> void
+
+      def connection_detached: -> void
+
+      def while_current: (String header, ?change: Integer?, ?connection: Integer?) { () -> void } -> bool
 
       def connection_ended: (Integer connection, Symbol event) -> void
 

@@ -46,6 +46,47 @@ RSpec.describe "the requests of a server-evaluated context" do
     edge.requests.map { |request| request.headers["x-featurehub"] }
   end
 
+  # The repository is told of a change before the connection is
+  it "do not stop a newer context's, if they are rejected just as the attributes change" do
+    config.use_polling_edge_service(30)
+    config.init
+    config.add_connection_listener { |event| events << event }
+    service = config.get_or_create_edge_service
+    changes = ["country=bangkok"]
+    allow(service).to receive(:rejected).and_wrap_original do |original, *args|
+      changes.pop(1).each { |header| config.repository.context_changed(header) }
+      original.call(*args)
+    end
+    answers["isaan"] << 403
+    context.country("isaan").build
+    expect([service.stopped, service.active, events.size]).to eq([false, true, 0])
+    answers["bangkok"] << 200
+    expect(context.country("bangkok").build.string("shop")).to eq("country=bangkok")
+    # the current context's still does
+    answers["isaan"] << 403
+    context.country("isaan").build
+    expect([service.stopped, service.active, events.size]).to eq([true, false, 1])
+  end
+
+  it "are not undone by an earlier one for the same context that is answered later" do
+    config.use_polling_edge_service(30)
+    config.init
+    service = config.get_or_create_edge_service
+    answers["isaan"] << 503
+    context.country("isaan").build
+    # as the timer does
+    timer = Thread.new { service.send(:get_updates) }
+    wait_until { sent.size == 3 && answers["isaan"].num_waiting == 1 }
+    # whichever of the two is answered first, it is the later one that is used
+    late = answers["isaan"]
+    answers["isaan"] = Queue.new << [200, JSON.generate([{ features: [feature("newer").merge(version: 2)] }])]
+    expect(context.build.string("shop")).to eq("newer")
+    late << [200, JSON.generate([{ features: [] }])]
+    timer.join
+    expect(context.string("shop")).to eq("newer")
+    expect(service.etag).to eq('"country=isaan"')
+  end
+
   %i[use_polling_edge_service use_passive_polling_edge_service].each do |use|
     describe "with #{use}" do
       before do

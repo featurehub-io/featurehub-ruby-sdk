@@ -5,9 +5,24 @@
 # which make every read or write fail until the block they return is called.
 RSpec.shared_examples "a store that can be damaged, or out of reach" do
   let(:repository) { config.repository }
+  let(:events) { [] }
 
   def held
     repository.extract_feature_state.map { |f| f["id"] }.sort
+  end
+
+  it "has no timer if it is closed while it is being created" do
+    seed([ling])
+    allow(timer).to receive(:execute) { events << :execute }
+    allow(timer).to receive(:shutdown) { events << :shutdown }
+    # the config's listener is the store
+    allow(repository).to receive(:notify_unless_changed).and_wrap_original do |original, *args|
+      repository.instance_variable_get(:@raw_listeners).first.close
+      original.call(*args)
+    end
+    store
+    expect(events).to eq(%i[execute shutdown])
+    expect(store).not_to be_connected
   end
 
   ["[{}]", "[null]", "[7]", '[{"id":"ling","version":2}]'].each do |text|
@@ -52,6 +67,33 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
       expect(held).to eq(name == "a deletion" ? %w[orm] : %w[orm tofu])
       expect(stored.map { |f| f["id"] }.sort).to eq(held)
     end
+  end
+
+  it "does not bring back what FeatureHub's first set left out, if the store can be read again but not written" do
+    seed([ling, orm])
+    repair_reads = break_reads
+    store
+    repository.notify("features", [ling], "polling")
+    repair_reads.call
+    repair_writes = break_writes
+    2.times { store.send(:refresh) }
+    expect([held, stored.size]).to eq([%w[ling], 2])
+    repair_writes.call
+    store.send(:refresh)
+    expect([held, stored]).to eq([%w[ling], [ling]])
+  end
+
+  it "does not bring it back if only the very first read fails, either" do
+    seed([ling, orm])
+    repository.notify("features", [ling], "polling")
+    repair = break_reads
+    # it says so before anything reads again
+    allow(logger).to receive(:error) { repair.call }
+    store
+    expect(logger).to have_received(:error).once
+    expect(held).to eq(%w[ling])
+    store.send(:refresh)
+    expect([held, stored]).to eq([%w[ling], [ling]])
   end
 
   it "merges a lone feature that arrived while the store was out of reach" do

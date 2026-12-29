@@ -54,6 +54,8 @@ attributes, so features were those of nobody until a context was built again.
 arrived.
 - fix: with passive polling, reading a feature before the first context was built asked FeatureHub for nobody's features.
 It now makes no request.
+- fix: polling could stop for good if the user's attributes changed just as the request for the old ones was rejected.
+- fix: if two requests for the same attributes were made at once, the earlier one's answer could replace the later one's.
 - fix: a context value that is not marked as UTF-8, as in a Rack header, is taken to be UTF-8.
 
 Redis and Memcache stores:

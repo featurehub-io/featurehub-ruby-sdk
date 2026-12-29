@@ -106,6 +106,15 @@ RSpec.describe FeatureHub::Sdk::LocalYamlStore do
         expect(logger).to have_received(:warn).with(/local-yaml/)
       end
 
+      it "does not make FeatureHub's features those of the user's new attributes, while they change" do
+        repository.context_changed("country=isaan")
+        repository.receiver_for("country=isaan").notify("features", [{ "id" => "1", "key" => "tofu", "version" => 1,
+                                                                       "type" => "STRING", "value" => "fiona" }])
+        repository.context_changed("country=bangkok")
+        load_yaml
+        expect([repository.loaded_for?("country=bangkok"), repository.ready?]).to eq([false, false])
+      end
+
       it "is used if FeatureHub only rejected the key, or the features came from a shared store" do
         repository.notify("failed", nil, "polling")
         shop("redis-store")

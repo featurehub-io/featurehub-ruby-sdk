@@ -73,15 +73,17 @@ module FeatureHub
         HYPHEN = /\A\s?#{PARTIAL} - #{PARTIAL}\s?\z/
         COMPARATOR = /\A(\^|~>?|[<>]?=?)#{PARTIAL}\z/
         ZERO = SemanticVersion.new([0, 0, 0])
+        # node-semver takes no larger number
+        MAX_NUMBER = (2**53) - 1
         NOTHING = [["<", SemanticVersion.new([0, 0, 0], ["0"])]].freeze
 
-        private_constant :PART, :PARTIAL, :BUILD, :HYPHEN, :COMPARATOR, :ZERO, :NOTHING
+        private_constant :PART, :PARTIAL, :BUILD, :HYPHEN, :COMPARATOR, :ZERO, :MAX_NUMBER, :NOTHING
 
         # Returns nil if the text is not a range
         def self.parse(text)
           # build metadata means nothing in a range, wherever it is
           sets = text.gsub(/\s+/, " ").split("||", -1).map { |set| parse_set(set.strip.gsub(BUILD, "")) }
-          return nil if sets.any?(&:nil?)
+          return nil if sets.any?(&:nil?) || sets.flatten(1).any? { |_, bound| bound.release.max > MAX_NUMBER }
 
           # >=0.0.0 is any version. An alternative that is only that is the whole range, so that no other lets a
           # pre-release in.
