@@ -301,7 +301,8 @@ module FeatureHub
         @told = edge
         # first, so that nothing for the last context can make it ready again
         @repo.context_changed(new_header) if @repo.respond_to?(:context_changed)
-        @repo.not_ready! unless current
+        # the SDK's own does this as the context changes: here, it could undo the arrival of the new features
+        @repo.not_ready! unless current || @repo.respond_to?(:change_of)
         # if it is the current one, this waits for its features, or asks again if they could not be fetched
         edge.context_change(new_header)
       end

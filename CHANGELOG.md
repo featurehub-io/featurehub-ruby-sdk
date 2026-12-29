@@ -50,6 +50,8 @@ the features if they are being fetched, and asks again if they could not be.
 closed. If the context is changed again meanwhile, it waits for the newest one's features.
 - fix: after `force_new_edge_service`, as in a web server's post-fork hook, the first request did not have the user's
 attributes, so features were those of nobody until a context was built again.
+- fix: if two threads built the same new context at once, the repository could stay not ready though its features had
+arrived.
 - fix: with passive polling, reading a feature before the first context was built asked FeatureHub for nobody's features.
 It now makes no request.
 - fix: a context value that is not marked as UTF-8, as in a Rack header, is taken to be UTF-8.
@@ -125,6 +127,8 @@ Connecting to FeatureHub:
 and in errors. They no longer are. Of an error from a server, another library or a YAML file, only its kind is logged,
 with any status number, Redis error code or line number, as its text can repeat them.
 - problems with a stream go to the config's logger. `ld-eventsource` wrote them to standard output.
+- if `MemcacheSessionStore` is given an address, and `Dalli.logger` has not been set, Dalli's own log is turned off. It
+wrote the account's name and errors to standard output. The store still logs its errors. Set `Dalli.logger` to keep it.
 - fix: polling with several API keys only sent the last one, so the other environments' features were missing.
 - an Edge URL can end in `/features`, which is not repeated, and a `#fragment` in it is ignored. `apiKey`, `contextSha`,
 `sdk_version` and `xfeaturehub` in its query string are not sent, as they are the SDK's own.

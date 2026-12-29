@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "logger"
 require_relative "shared_session_store"
 
 module FeatureHub
@@ -58,6 +59,10 @@ module FeatureHub
       private
 
       def open_client(connection, _options)
+        # Its default logger writes errors to standard output with their text, and the account's name. The store logs
+        # what kind of error it is. An application's own logger, or Rails', is left as it is.
+        given = Dalli.instance_variable_get(:@logger) || Dalli.rails_logger
+        Dalli.logger = Logger.new(nil) unless given
         Dalli::Client.new(connection, serializer: JSON)
       end
 

@@ -94,7 +94,7 @@ config.use_polling_edge_service(30)
 config.init
 ```
 
-If the config is already connected, it keeps that connection until you call `config.force_new_edge_service.poll`.
+If the config is already connected, it keeps that connection until you call `config.force_new_edge_service.poll`. That is also what makes a new connection if you close the connection itself (`config.get_or_create_edge_service.close`): reading a feature or building a context does not. Once `config.close` has been called there are no more connections, so create a new config.
 
 ```ruby
 # OR — reads FEATUREHUB_CONNECT_INTERVAL env var, defaults to 30 seconds

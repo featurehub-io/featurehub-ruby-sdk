@@ -3,10 +3,13 @@
 require "logger"
 require "stringio"
 require "tmpdir"
+require_relative "../../support/environment"
 require_relative "../../support/fake_edge"
 
 # featurehub-protocol.yaml featurehub_edge.request_url.in_logs
 RSpec.describe "what is logged" do
+  include EnvironmentHelper
+
   let(:output) { StringIO.new }
   let(:key) { "omuco/isaan/keep*silent" }
   let(:secret) { /silent|always|wonder/ }
@@ -122,6 +125,7 @@ RSpec.describe "what is logged" do
   { "an alias" => "flagValues:\n  chago: *always-wonder", "a quote" => "flagValues:\n  chago: \"always-wonder",
     "a key twice" => "flagValues:\n  always-wonder: 1\n  always-wonder: 2", "text" => "always-wonder",
     "a tag" => "flagValues:\n  chago: !always-wonder 1", "a value" => "flagValues: always-wonder",
+    "a directive" => "%always-wonder 1\n---\nflagValues:\n  chago: 1",
     "a class" => "flagValues:\n  chago: !ruby/object:Always-wonder {}" }.each do |what, text|
     it "has nothing of a YAML file with #{what} that cannot be read" do
       Dir.mktmpdir do |dir|
@@ -132,6 +136,26 @@ RSpec.describe "what is logged" do
       end
       expect(output.string).not_to match(/wonder/i)
     end
+  end
+
+  # Dalli's default logger writes to standard output
+  it "is all that is written of a Memcache client's problems, unless the application has given Dalli a logger" do
+    given = Dalli.instance_variable_get(:@logger)
+    config = FeatureHub::Sdk::FeatureHubConfig.new("http://127.0.0.1:1", [key])
+    open_store = lambda do
+      FeatureHub::Sdk::MemcacheSessionStore.new("memcached://fwend:always@127.0.0.1:1", config,
+                                                logger: Logger.new(output)).close
+    end
+    Dalli.logger = nil
+    expect(&open_store).not_to RSpec::Matchers::BuiltIn::Output.new(nil).to_stdout
+    expect(output.string).to match(/unable to read features from memcache/)
+    expect(output.string).not_to match(/fwend|always/)
+    Dalli.logger = own = Logger.new(StringIO.new)
+    open_store.call
+    expect(Dalli.logger).to be(own)
+  ensure
+    Dalli.logger = given
+    config.close
   end
 
   it "has only the code of a Redis server's error, and the kind of a Memcache one" do
@@ -182,8 +206,9 @@ RSpec.describe "what is logged" do
       config = FeatureHub::Sdk::FeatureHubConfig.new(edge.url, [key], nil, nil, Logger.new(output))
       expect do
         config.use_streaming_edge_service
-        config.init
-        100.times { output.string.match?(/stream.*(503|ContentType)/i) ? break : sleep(0.02) }
+        # if the first attempt cannot connect, the next is soon
+        with_env("FEATUREHUB_SSE_INITIAL_RETRY_DELAY" => "50ms") { config.init }
+        500.times { output.string.match?(/stream.*(503|ContentType)/i) ? break : sleep(0.02) }
         config.close
       end.not_to RSpec::Matchers::BuiltIn::Output.new(nil).to_stdout # output is the log
       expect(output.string).to match(status == 503 ? /503/ : /HTTPContentTypeError/)

@@ -72,6 +72,25 @@ RSpec.describe "one connection" do
       end
     end
 
+    # conformance: replaced-connection, the run for SDKs with threads
+    it "is only replaced once an answer that is being applied has been" do
+      config.use_polling_edge_service(30)
+      old = config.get_or_create_edge_service
+      replacing = nil
+      allow(config.repository).to receive(:load_for).and_wrap_original do |original, *args, &block|
+        before = config.repository.connection
+        replacing = Thread.new { config.force_new_edge_service }
+        expect([replacing.join(0.1), config.repository.connection]).to eq([nil, before])
+        original.call(*args, &block)
+      end
+      old.send(:get_updates)
+      expect(replacing.join(2)).to be(replacing)
+      held = config.repository.extract_feature_state
+      expect(config.repository.receiver_for("").notify("features", [newer], "polling")).to be(true)
+      old.send(:get_updates)
+      expect([held.size, config.repository.extract_feature_state]).to eq([JSON.parse(features).size, [newer]])
+    end
+
     it "changes nothing by a late answer to a poll" do
       config.use_polling_edge_service(30)
       replace_while_reading { |old| old.send(:get_updates) }

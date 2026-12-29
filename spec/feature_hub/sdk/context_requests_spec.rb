@@ -83,6 +83,28 @@ RSpec.describe "the requests of a server-evaluated context" do
         expect([sent.last, context.string("shop")]).to eq(["country=isaan"] * 2)
       end
 
+      # requests.early_answer, conformance: early-context-features. The same user's other context asks first.
+      it "count if they are answered before the change is marked, and are not made again" do
+        answers["isaan"] << 200
+        context.country("isaan").build
+        before = sent.size
+        other = config.new_context.country("bangkok")
+        early = false
+        edge_service = config.get_or_create_edge_service
+        allow(edge_service).to receive(:current_context?).and_wrap_original do |original, header|
+          original.call(header).tap do |current|
+            next if current || early
+
+            early = true
+            answers["bangkok"] << 200
+            other.build
+          end
+        end
+        context.country("bangkok").build
+        expect([early, sent.drop(before)]).to eq([true, ["country=bangkok"]])
+        expect([config.repository.ready?, context.string("shop")]).to eq([true, "country=bangkok"])
+      end
+
       # transport.replaced_connection.carry_on, conformance: replaced-connection-carries-on
       it "have the user's current attributes from the first one of a new connection" do
         answers["isaan"] << 200
@@ -96,6 +118,16 @@ RSpec.describe "the requests of a server-evaluated context" do
         context.country("bangkok").build
         expect([sent.drop(before),
                 context.string("shop")]).to eq([%w[country=isaan country=bangkok], "country=bangkok"])
+      end
+
+      it "have them too if the connection is replaced by giving the config another edge service" do
+        answers["isaan"] << 200
+        context.country("isaan").build
+        before = sent.size
+        config.edge_service_provider(->(*args) { FeatureHub::Sdk::PassivePollingEdgeService.new(*args[0..2], 30) })
+        answers["isaan"] << 200
+        2.times { expect(context.string("shop")).to eq("country=isaan") }
+        expect(sent.drop(before)).to eq(["country=isaan"])
       end
 
       it "need not wait for an earlier one, if the timer has already fetched the new attributes' features" do

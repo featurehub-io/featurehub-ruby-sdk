@@ -113,7 +113,11 @@ module FeatureHub
           next if current_context?(header)
 
           # if it changes back, its features have to be fetched again, but not only because there is a new connection
-          @loaded_for = :outdated unless @loaded_for.nil? || header.to_s == @last_context
+          unless header.to_s == @last_context
+            @loaded_for = :outdated unless @loaded_for.nil?
+            # in the same step, or it could undo the new features' arrival
+            @ready = false
+          end
           @last_context = @current_context = header.to_s
           @change += 1
           @awaiting = @full_set
