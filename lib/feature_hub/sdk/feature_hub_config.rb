@@ -126,12 +126,11 @@ module FeatureHub
       def self.read_only(api_key = nil, repository: nil, logger: nil)
         api_key = ENV.fetch("FEATUREHUB_CLIENT_API_KEY", nil) if api_key.nil? || api_key.strip.empty?
         if api_key.nil? || api_key.strip.empty?
-          raise ArgumentError, "read-only mode needs an API key, which names the environment"
+          EdgeUrl.refuse("read-only mode needs an API key, which names the environment")
         end
-        raise ArgumentError, "read-only mode needs a client-evaluated API key" unless api_key.include?("*")
+        EdgeUrl.refuse("read-only mode needs a client-evaluated API key") unless api_key.include?("*")
         if api_key.strip.split("/")[-2].to_s.strip.empty?
-          raise ArgumentError,
-                "read-only mode needs an API key with an environment id, as nothing is stored without one"
+          EdgeUrl.refuse("read-only mode needs an API key with an environment id, as nothing is stored without one")
         end
 
         config = new(nil, [api_key.strip], repository, nil, logger)
@@ -422,7 +421,7 @@ module FeatureHub
       def detect_client_evaluated(api_keys)
         @client_evaluated = !api_keys.detect { |k| k.include?("*") }.nil?
         if api_keys.detect { |k| (@client_evaluated && !k.include?("*")) || (!@client_evaluated && k.include?("*")) }
-          raise "api keys must all be of one type"
+          EdgeUrl.refuse("api keys must all be of one type", RuntimeError)
         end
       end
     end

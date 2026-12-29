@@ -90,6 +90,12 @@ module FeatureHub
         raise URI::InvalidURIError, "the FeatureHub Edge URL is not valid", cause: nil
       end
 
+      # Raises an error from here, for a method whose local variables have an API key or a URL: an error reporter can
+      # send those of the method that raised it
+      def refuse(message, type = ArgumentError)
+        raise type, message, caller, cause: nil
+      end
+
       # The server alone, to log
       def server(url)
         uri = URI.parse(url)

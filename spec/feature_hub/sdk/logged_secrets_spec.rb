@@ -138,6 +138,54 @@ RSpec.describe "what is logged" do
     end
   end
 
+  # conformance: stack-traces. Ruby keeps no variables with an error, but an error reporter can, in this way: those of
+  # the method that raises it.
+  describe "with an error that an application is given" do
+    let(:variables) { [] }
+    let(:recorder) do
+      TracePoint.new(:raise) do |point|
+        frame = point.binding
+        variables << [point.raised_exception, frame.local_variables.map { |name| frame.local_variable_get(name) }]
+      end
+    end
+    let(:config) { FeatureHub::Sdk::FeatureHubConfig.new("http://fwend:always@127.0.0.1:1", [key]) }
+    let(:read_only) { FeatureHub::Sdk::FeatureHubConfig.read_only(key) }
+
+    sdk = FeatureHub::Sdk
+    { "keys of two types" => ->(*) { sdk::FeatureHubConfig.new("http://chago", %w[omuco/silent*orm omuco/silent]) },
+      "an Edge URL that is not valid" => ->(*) { sdk::FeatureHubConfig.new("http://a:always@o b", ["silent*"]).init },
+      "one whose port is not a number" => lambda { |*|
+        sdk::FeatureHubConfig.new("http://chago:kwong/?token=always", ["silent"])
+                             .tap(&:use_polling_edge_service).init
+      },
+      "a server-evaluated key in read-only mode" => ->(*) { sdk::FeatureHubConfig.read_only("omuco/isaan/silent") },
+      "no environment in read-only mode" => ->(*) { sdk::FeatureHubConfig.read_only("silent*orm") },
+      "an updater without a key" => ->(*) { sdk::FeatureUpdater.new("http://fwend:always@chago", nil) },
+      "a Redis URL that is not valid" => ->(config, _) { sdk::RedisSessionStore.new("redis://:always@o b", config) },
+      "a store's interval" => lambda { |config, _|
+        sdk::RedisSessionStore.new("redis://:always@chago", config, refresh_timeout: 0)
+      },
+      "a store that cannot be attached in read-only mode" => lambda { |_, read_only|
+        allow_any_instance_of(sdk::RedisSessionStore).to receive(:client_gem_available?).and_return(false)
+        sdk::RedisSessionStore.new("redis://:always@chago", read_only)
+      } }.each do |what, use|
+      it "are neither in it, its cause nor the variables recorded with it, for #{what}" do
+        given = [config, read_only]
+        error = begin
+          recorder.enable { instance_exec(*given, &use) }
+        rescue StandardError => e
+          e
+        end
+        expect(error).to be_a(StandardError)
+        expect(error.cause).to be_nil
+        recorded = variables.select { |raised, _| raised.equal?(error) }.map(&:last)
+        expect(recorded.size).to be >= 1
+        expect([error.full_message, error.inspect, recorded.inspect].join).not_to match(secret)
+        expect(error.backtrace.first).not_to include("refuse")
+      end
+    end
+  end
+
   # Dalli's default logger writes to standard output
   it "is all that is written of a Memcache client's problems, unless the application has given Dalli a logger" do
     given = Dalli.instance_variable_get(:@logger)

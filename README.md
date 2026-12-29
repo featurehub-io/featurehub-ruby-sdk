@@ -414,6 +414,8 @@ redis = Redis.new(url: "redis://localhost:6379", db: 1)
 store = FeatureHub::Sdk::RedisSessionStore.new(redis, config)
 ```
 
+What a client of your own logs is up to you. The SDK does not change its settings, so any logging or tracing you have added to it, such as `redis-client` middleware, can record the commands and the features in them, and perhaps the Redis address and password.
+
 You can also pass a `RedisSessionStoreOptions` object directly:
 
 ```ruby
@@ -460,6 +462,8 @@ You can also pass an existing `Dalli::Client` instead of a connection string. Th
 dalli = Dalli::Client.new("localhost:11211", serializer: JSON)
 store = FeatureHub::Sdk::MemcacheSessionStore.new(dalli, config)
 ```
+
+**Dalli's own log:** Dalli has one logger for the whole process. If you set `Dalli.logger`, or use Rails, the SDK leaves it as it is. Dalli can then write there the server's address, the Memcache user name, item keys, and errors in full with whatever text the server sent. If this matters, give Dalli a logger that leaves these out. If you have not set one, the store turns Dalli's log off when it opens the client from a connection string. If you pass a client of your own, Dalli writes to standard output by default.
 
 The features are one item, `{prefix}_{environment_id}_features`: an uncompressed JSON array of all feature states that never expires. Every write is a compare-and-set of the whole item, so concurrent writers merge their changes rather than overwrite each other's, and an evicted item is written again in full by the next change.
 

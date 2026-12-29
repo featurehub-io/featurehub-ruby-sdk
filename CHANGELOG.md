@@ -128,6 +128,8 @@ Connecting to FeatureHub:
 - fix: API keys, an Edge URL's query string, user and password, and a Redis or Memcache address's password could be in logs
 and in errors. They no longer are. Of an error from a server, another library or a YAML file, only its kind is logged,
 with any status number, Redis error code or line number, as its text can repeat them.
+- an error reporter that records local variables with an error no longer gets an API key, or a URL with a password, from
+the SDK's own errors.
 - problems with a stream go to the config's logger. `ld-eventsource` wrote them to standard output.
 - if `MemcacheSessionStore` is given an address, and `Dalli.logger` has not been set, Dalli's own log is turned off. It
 wrote the account's name and errors to standard output. The store still logs its errors. Set `Dalli.logger` to keep it.

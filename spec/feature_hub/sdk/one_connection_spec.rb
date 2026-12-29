@@ -299,6 +299,31 @@ RSpec.describe "one connection" do
     own_config.close
   end
 
+  # conformance: replaced-connection-carries-on, the run whose first request fails
+  %i[use_polling_edge_service use_passive_polling_edge_service].each do |use|
+    { "a new provider" => ->(config) { config.edge_service_provider(config.edge_service_provider) },
+      "force_new_edge_service" => :force_new_edge_service.to_proc }.each do |name, replace|
+      it "is not ready if the user's plan changed and its first request fails, with #{use} and #{name}" do
+        sent = Queue.new
+        server = FakeEdge.new do |request|
+          sent << request.headers["x-featurehub"]
+          request.headers["x-featurehub"].include?("paid") ? [503, {}, ""] : [200, {}, "[{\"features\": #{features}}]"]
+        end
+        server_config = FeatureHub::Sdk::FeatureHubConfig.new(server.url, ["omuco/isaan/ling"])
+        server_config.public_send(use, 30)
+        context = server_config.new_context.user_key("orm").attribute_value("plan", ["free"]).build
+        expect([context.string("shop"), server_config.repository.ready?]).to eq(["ling", true])
+        replace.call(server_config)
+        context.attribute_value("plan", ["paid"]).build
+        expect([context.string("shop"), server_config.repository.ready?]).to eq([nil, false])
+        expect(Array.new(sent.size) { sent.pop }).to eq(%w[plan=free,userkey=orm plan=paid,userkey=orm])
+      ensure
+        server_config.close
+        server.close
+      end
+    end
+  end
+
   it "is told of a context made before a fork, though it has not changed" do
     sent = Queue.new
     server = FakeEdge.new do |request|

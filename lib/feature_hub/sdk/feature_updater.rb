@@ -26,8 +26,8 @@ module FeatureHub
       end
 
       def initialize(edge_url, api_key, headers: {}, timeout: DEFAULT_TIMEOUT, logger: nil)
-        raise ArgumentError, "a feature updater needs the Edge URL and an API key" if [edge_url, api_key].any? do |text|
-          text.to_s.strip.empty?
+        if [edge_url, api_key].any? { |text| text.to_s.strip.empty? }
+          EdgeUrl.refuse("a feature updater needs the Edge URL and an API key")
         end
 
         host, @query = EdgeUrl.split(edge_url.strip)

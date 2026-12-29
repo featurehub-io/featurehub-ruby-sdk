@@ -58,11 +58,11 @@ module FeatureHub
         @read_only = config.read_only?
 
         refresh_timeout = @read_only ? options.read_only_refresh_timeout : options.refresh_timeout
-        raise ArgumentError, "refresh_timeout must be more than 0" unless refresh_timeout.positive?
+        EdgeUrl.refuse("refresh_timeout must be more than 0") unless refresh_timeout.positive?
 
         reason = refusal(config)
         if reason
-          raise ArgumentError, "#{name} store not attached: #{reason}" if @read_only
+          EdgeUrl.refuse("#{name} store not attached: #{reason}") if @read_only
 
           @logger&.error("[featurehubsdk] #{name} store not attached: #{reason}")
           return
