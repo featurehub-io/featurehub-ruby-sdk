@@ -11,6 +11,9 @@ module FeatureHub
       # The SDK's own, which are not taken from the Edge URL as well
       OWN_PARAMETERS = %w[apiKey contextSha sdk_version xfeaturehub].freeze
 
+      # Those whose server can be logged. Of another, what looks like the scheme can be a user's name.
+      SCHEMES = %w[http:// https:// redis:// rediss:// memcached://].freeze
+
       # Gives Faraday a query as it was written. Its own encoders sort the parameters, and one of them keeps only the
       # last of several API keys.
       module AsWritten
@@ -49,14 +52,23 @@ module FeatureHub
         return error_kind(error) if error.is_a?(URI::Error) || error.is_a?(JSON::ParserError)
 
         text = ContextHeader.utf8(error.message.to_s).scrub
-        # an @ after what looks like the server, or a port that is not a number, means that it can have a password
         text.gsub(%r{([a-z][a-z0-9+.-]*://)(?:[^\s/?#]*@)?([^\s/?#"'<>]*)([^\s"'<>]*)}i) do
           scheme, server, rest = Regexp.last_match.captures
-          rest.include?("@") || !server.match?(/\A(?:\[[\h:.]*\]|[^:]*)(?::\d*)?\z/) ? scheme : "#{scheme}#{server}"
+          next "a URL" unless SCHEMES.include?(scheme.downcase)
+
+          server?(server, rest) ? "#{scheme}#{server}" : scheme
         end
+            # nor is it known what is first in a URL without a scheme
+            .gsub(%r{(?<![\w:/])//[^\s/"'<>][^\s"'<>]*}, "a URL")
             .gsub(/\?[^\s"'<>]*=[^\s"'<>]*/, "")
             # an address without a scheme
             .gsub(/[^\s"'<>]*:[^\s"'<>]*@/, "")
+      end
+
+      # Whether it is the server's name, and not the start of a password: an @ after it, a port that is not a number,
+      # or an escape in it, means that it can be
+      def server?(server, rest = "")
+        !rest.match?(/@|%40/) && server.match?(/\A(?:\[[\h:.]*\]|[^:%]*)(?::\d*)?\z/)
       end
 
       # What kind of error it is, to log. Not its message: that can repeat the URL, what a server said, or a part of a
@@ -103,7 +115,7 @@ module FeatureHub
       # The server alone, to log
       def server(url)
         uri = URI.parse(url)
-        return "a URL that is not valid" unless uri.is_a?(URI::HTTP) && !uri.host.to_s.empty?
+        return "a URL that is not valid" unless uri.is_a?(URI::HTTP) && !uri.host.to_s.empty? && server?(uri.host)
 
         "#{uri.scheme}://#{uri.host}:#{uri.port}"
       rescue URI::Error

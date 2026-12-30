@@ -97,6 +97,28 @@ RSpec.describe "one connection" do
       expect([held.size, config.repository.extract_feature_state]).to eq([JSON.parse(features).size, [newer]])
     end
 
+    # what it has still to say once its features are held
+    it "does not say that the environment is stale, or that it failed, by polling or streaming" do
+      { polling: ->(old) { old.send(:get_updates) },
+        streaming: lambda do |old|
+          old.send(:process_event, SSE::StreamEvent.new(:features, features))
+          old.send(:process_event, SSE::StreamEvent.new(:config, '{"edge.stale": true}'))
+          old.send(:process_event, SSE::StreamEvent.new(:failure, "{}"))
+        end }.each do |how, late|
+        config.use_polling_edge_service(30) if how == :polling
+        config.use_streaming_edge_service if how == :streaming
+        old = config.force_new_edge_service
+        polled = instance_double(Faraday::Response, status: 236, headers: {}, body: "[{\"features\": #{features}}]")
+        allow(old.instance_variable_get(:@conn)).to receive(:get).and_return(polled) if how == :polling
+        allow(old).to receive(:notify_features).and_wrap_original do |original, *args, **options|
+          original.call(*args, **options).tap { config.force_new_edge_service }
+        end
+        late.call(old)
+        expect(old).to have_received(:notify_features).once
+        expect([config.environment_stale?, config.connection_failed?]).to eq([false, false])
+      end
+    end
+
     it "changes nothing by a late answer to a poll" do
       config.use_polling_edge_service(30)
       replace_while_reading { |old| old.send(:get_updates) }

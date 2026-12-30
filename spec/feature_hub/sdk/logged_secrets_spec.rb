@@ -43,7 +43,8 @@ RSpec.describe "what is logged" do
 
     it "nor has anything with #{mode}, if the URL has no http://" do
       urls = ["omu.co/?token=wonder", "fwend:always@127.0.0.1", "fwend:always@127.0.0.1:1/?token=wonder",
-              "fwend:always/path", "fwend:always", "http:/fwend:always@omu.co", "http:fwend:always@omu.co"]
+              "fwend:always/path", "fwend:always", "http:/fwend:always@omu.co", "http:fwend:always@omu.co",
+              "fwend://always/path", "//always/path", "http://always%40omu.co/", "http://fwend:always%40omu.co/"]
       errors = urls.map do |url|
         use(url, mode)
       rescue StandardError => e
@@ -55,7 +56,9 @@ RSpec.describe "what is logged" do
     end
 
     it "has only the server with #{mode}, if a password has a / in it" do
-      use("http://127.0.0.1:1/always@omu.co", mode)
+      ["always@omu.co", "always%40omu.co", "always?x@omu.co", "always#x@omu.co"].each do |rest|
+        use("http://127.0.0.1:1/#{rest}", mode)
+      end
       expect(output.string).to include("http://127.0.0.1:1")
       expect(output.string).not_to match(/#{secret}|omu/)
     end
@@ -298,6 +301,13 @@ RSpec.describe "what is logged" do
       "bad: redis://fwend:won/der@omu.co now" => "bad: redis:// now",
       "bad: redis://fwend:won@d#er@omu.co now" => "bad: redis:// now",
       "bad: redis://fwend:won@der@omu.co now" => "bad: redis://omu.co now",
+      "bad: https://fwend:1/won?der@omu.co now" => "bad: https:// now",
+      "bad: https://fwend:1/won%40omu.co now" => "bad: https:// now",
+      "bad: https://won%40omu.co/ now" => "bad: https:// now",
+      "bad: fwend://wonder/path now" => "bad: a URL now",
+      "bad: //wonder/path now" => "bad: a URL now",
+      "bad: redis://omu.co:6379/1 now" => "bad: redis://omu.co:6379 now",
+      "this // that" => "this // that",
       "bad: https://fwend:won/der now" => "bad: https:// now",
       "bad: https://[::1]:80/?token=wonder now" => "bad: https://[::1]:80 now",
       "bad: https://omu.co?token=wonder now" => "bad: https://omu.co now",
