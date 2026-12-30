@@ -342,9 +342,9 @@ module FeatureHub
 
       def get_attr: (key: String | Symbol, ?default_val: ContextAttributeScalar?) -> Array[ContextAttributeScalar]
 
-      def list?: (key: String | Symbol) -> bool
+      def list?: (String | Symbol key) -> bool
 
-      def empty_list?: (key: String | Symbol) -> bool
+      def empty_list?: (String | Symbol key) -> bool
 
       def default_percentage_key: -> String?
 

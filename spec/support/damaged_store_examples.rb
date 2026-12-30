@@ -153,6 +153,30 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
   describe "that has a feature from before it was renamed" do
     let(:renamed) { ling.merge("key" => "sirilak") }
 
+    it "is given a new type too" do
+      retyped = ling.merge("type" => "BOOLEAN", "value" => true)
+      store
+      repository.notify("features", [ling, orm], "polling")
+      repository.notify("feature", retyped, "polling")
+      expect(stored).to contain_exactly(ling, orm)
+      repository.notify("feature", feature("orm", 2), "polling")
+      expect(stored).to contain_exactly(retyped, feature("orm", 2))
+    end
+
+    # feature-store.yaml redis_store.refresh_keeps_renames: only what FeatureHub has sent this process stays as it was
+    [false, true].each do |sent|
+      it "is written to an emptied store with #{sent ? "the key FeatureHub sent" : "another process's new one"}" do
+        seed([ling, orm])
+        store
+        repository.notify("features", [ling, orm], "polling") if sent
+        seed([renamed, feature("orm", 2)])
+        store.send(:refresh)
+        empty.call
+        repository.notify("feature", tofu, "polling")
+        expect(stored_keys).to eq("ling" => sent ? "ling_key" : "sirilak", "orm" => "orm_key", "tofu" => "tofu_key")
+      end
+    end
+
     def stored_keys
       stored.to_h { |f| [f["id"], f["key"]] }
     end

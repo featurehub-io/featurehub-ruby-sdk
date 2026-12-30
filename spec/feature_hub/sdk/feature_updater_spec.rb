@@ -1,8 +1,11 @@
 # frozen_string_literal: true
 
+require_relative "../../support/environment"
 require_relative "../../support/fake_edge"
 
 RSpec.describe FeatureHub::Sdk::FeatureUpdater do
+  include EnvironmentHelper
+
   let(:reply) { { with: [200, {}, ""] } }
   let(:edge) { FakeEdge.new { reply[:with] } }
   let(:updater) { described_class.new(edge.url, "omuco/isaan/ling*orm", headers: { "X-Gateway" => "chago" }) }
@@ -87,6 +90,8 @@ RSpec.describe FeatureHub::Sdk::FeatureUpdater do
     config.feature_updater.update("fiona", value: true)
     expect(sent.target).to eq("/features/ling*orm/fiona")
     expect(sent.headers["x-gateway"]).to eq("juad")
-    expect { FeatureHub::Sdk::FeatureHubConfig.new.feature_updater }.to raise_error(ArgumentError)
+    with_env("FEATUREHUB_EDGE_URL" => nil) do
+      expect { FeatureHub::Sdk::FeatureHubConfig.new.feature_updater }.to raise_error(ArgumentError)
+    end
   end
 end

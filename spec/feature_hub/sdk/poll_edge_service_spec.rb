@@ -231,9 +231,9 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
         replies(reply("[]", "ling"), reply("[]", "orm"))
         changer = nil
         changing = Queue.new
-        allow(poller).to receive(:use_context).and_wrap_original do |original, header|
-          changing << header
-          original.call(header)
+        allow(poller).to receive(:enter_context_lock).and_wrap_original do |original, *args|
+          changing << true
+          original.call(*args)
         end
         allow(repo).to receive(:notify) do
           next if changer
@@ -241,7 +241,7 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
           changing.clear
           changer = Thread.new { poller.context_change("country=bangkok") }
           # it has to wait for the features and etag of the old context
-          expect([changing.pop(timeout: 5), changer.join(0.1)]).to eq(["country=bangkok", nil])
+          expect([changing.pop(timeout: 5), changer.join(0.1)]).to eq([true, nil])
         end
         poller.context_change("country=isaan")
         changer.join
@@ -293,6 +293,25 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
           arrive(how)
           expect([sent, poller.etag]).to eq([[nil, nil, nil], "ling 2"])
           expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 3
+        end
+      end
+
+      # nothing says that the other thread is not one of the application's, which has to wait for the features
+      { "the same" => "country=isaan", "another" => "country=bangkok" }.each do |which, header|
+        it "does not wait for ever for a repository that waits for another thread to build #{which} context" do
+          poller.instance_variable_set(:@timeout, 0.2)
+          allow(logger).to receive(:warn)
+          replies(*Array.new(3) { |i| reply("[]", "ling #{i}") })
+          given = 0
+          allow(repo).to receive(:notify) do
+            given += 1
+            Thread.new { poller.context_change(header) }.join(5) || raise("it still waits") if given == 1
+          end
+          poller.context_change("country=isaan")
+          500.times { poller.current_context?(header) && poller.etag ? break : sleep(0.01) }
+          changes = which == "another" ? 1 : 0
+          expect([poller.current_context?(header), poller.etag, given]).to eq([true, "ling #{changes}", 1 + changes])
+          expect(logger).to have_received(:warn).once
         end
       end
 

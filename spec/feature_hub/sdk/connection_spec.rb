@@ -400,6 +400,19 @@ RSpec.describe "connecting to FeatureHub" do
       expect(requests.size).to eq(2)
     end
 
+    it "makes one request if a repository reads a feature while it is being given them" do
+      config.init
+      read = []
+      allow(config.repository).to receive(:notify_for).and_wrap_original do |original, *args, **options|
+        read << config.value("shop") if read.size < 5
+        original.call(*args, **options)
+      end
+      value[:is] = "orm"
+      clock[:at] += 30
+      expect(config.value("shop")).to eq("orm")
+      expect([read, requests.size]).to eq([%w[ling], 2])
+    end
+
     it "waits for the interval after a failure too, keeping its features" do
       config.init
       status[:is] = 503

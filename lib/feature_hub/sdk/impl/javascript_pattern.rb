@@ -31,10 +31,10 @@ module FeatureHub
         # \k is the letter k unless the pattern has a group with a name
         NAMED_GROUP = /\A(?:\\.|\[(?:\\.|[^\]\\])*\]|(?!\(\?<[^=!])[^\\\[])*\(\?<[^=!]/m
 
-        # A group's name can have a $, and any of it can be written as an escape, which Ruby does not take
-        NAME = /[[:alpha:]_$][[:word:]$]*/
+        # A group's name is a JavaScript identifier, and any of it can be written as an escape, which Ruby does not take
+        NAME = /[\p{IDS}_$][\p{IDC}$\u200c\u200d]*/
         NAME_ESCAPE = /\\u(?:\h{4}|\{\h+\})/
-        WRITTEN_NAME = /<(?:[[:word:]$]|#{NAME_ESCAPE})+>/
+        WRITTEN_NAME = /<(?:[\p{IDC}$\u200c\u200d]|#{NAME_ESCAPE})+>/
         NAMED_REFERENCE = /\\k#{WRITTEN_NAME}/
         GROUP_HEADER = /\(\?#{WRITTEN_NAME}/
         # A control character, inside a class only
@@ -81,6 +81,7 @@ module FeatureHub
 
           header = @scanner.scan(GROUP_HEADER)
           return with_plain_name(header) if header
+          raise RegexpError, "invalid group name" if @scanner.check(/\(\?<(?![=!])/)
 
           reference = @scanner.scan(NAMED_REFERENCE) if @named_groups
           return with_plain_name(reference) if reference

@@ -38,7 +38,8 @@ module FeatureHub
       private
 
       def request_if_stale
-        return unless stale?
+        # an application's own repository can read a feature while it is being given them
+        return if @request_lock.mon_owned? || !stale?
 
         # one request at a time; those who waited for it find the features fresh
         return unless enter_request_lock
@@ -78,10 +79,6 @@ module FeatureHub
         get_updates
       ensure
         @requested_at = now
-      end
-
-      def now
-        Process.clock_gettime(Process::CLOCK_MONOTONIC)
       end
     end
   end

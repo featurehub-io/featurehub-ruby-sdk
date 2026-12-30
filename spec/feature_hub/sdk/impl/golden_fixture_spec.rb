@@ -71,7 +71,11 @@ RSpec.describe "rollout strategies conformance" do
    ['(?<$>a)\k<$>', "aa", true], ["(?<$>a)$", "ab", false], ['(?<a$b>x)\k<a$b>$', "xx", true],
    ['(?<\u0061>a)\k<\u0061>', "aa", true], ['(?<\u{61}>a)\k<a>', "aa", true], ['(?<a>a)\k<\u{0061}>$', "ab", false],
    ['(?<a\u0024>a)\k<a$>', "aa", true], ['(?<\ud835\udc9c>a)\k<\u{1d49c}>', "aa", true],
-   ['(?<\u0031>a)', "a", false], ['(?<\u{110000}>a)', "a", false], ['(?<\ud835>a)', "a", false],
+   # what a name can have is what a JavaScript identifier can
+   ["(?<℘>x)\\k<℘>", "xx", true], ["(?<ⅷ·>x)\\k<ⅷ·>", "xx", true], ["(?<a\u200d>x)", "x", true],
+   ["(?<a‿b>x)\\k<a‿b>", "xx", true], ["(?<‿b>x)", "x", false], ["(?<①>x)", "x", false], ["(?<ः>x)", "x", false],
+   ['(?<\u2118>x)\k<℘>', "xx", true], ['(?<\u0031>a)', "a", false], ['(?<\u{110000}>a)', "a", false],
+   ['(?<\ud835>a)', "a", false],
    ['(?<a\u002d>a)', "a", false], ['(?<a>a)\k<\u0062>', "aa", false], ['^\k<\u0061>$', "k<a>", true],
    ['^[\c_]$', "\x1f", true], ['^[\c_]$', "_", false], ['^[\c0]$', "\x10", true], ['^[\c9-\c_]$', "\x1a", true],
    ['^[\c!]$', "\\", true], ['\c0', '\c0', true], ['^[\cA]$', "\x01", true]]

@@ -224,9 +224,17 @@ RSpec.describe "one connection" do
       let(:stream) { ->(_) { [503, {}, ""] } }
 
       it "does not retry" do
+        waiting = Queue.new
+        service = config.get_or_create_edge_service
+        allow(service).to receive(:end_when_closed).and_wrap_original do |original, client, closed|
+          allow(closed).to receive(:wait).and_wrap_original do |wait, *args|
+            waiting << true
+            wait.call(*args)
+          end
+          original.call(client, closed)
+        end
         with_env("FEATUREHUB_SSE_INITIAL_RETRY_DELAY" => "300ms") { config.init }
-        wait_until { opened.size == 1 }
-        sleep(0.05)
+        expect(waiting.pop(timeout: 5)).to be(true)
         config.close
         wait_until { Thread.list.none? { |thread| thread.name == "LD/SSEClient" } }
         sleep(0.4)
@@ -235,17 +243,20 @@ RSpec.describe "one connection" do
     end
 
     context "when it was still connecting" do
+      let(:closed) { Queue.new }
       let(:stream) do
         lambda do |request|
-          sleep(0.2)
+          closed.pop
           request.stream(": hello\n\n")
         end
       end
 
       it "is dropped" do
+        closed
         config.init
         wait_until { opened.size == 1 }
         config.close
+        closed << true
         wait_until { dropped.size == 1 }
       end
     end

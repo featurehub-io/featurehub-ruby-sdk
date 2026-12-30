@@ -99,7 +99,9 @@ the stored ones, and features that FeatureHub had removed stayed in the store. E
 - fix: a single feature that arrived while the store was empty was lost when another process stored every feature.
 - fix: a feature that another process had stored and then deleted could come back, if this process had failed to store it.
 - fix: a feature that was renamed in FeatureHub stayed in the store under its old key until it changed again. The next
-change of any feature now stores the new key. The rename alone is not a reason to write, as it does not change the version.
+change of any feature now stores the new key, or type if that was changed. The rename alone is not a reason to write, as
+it does not change the version.
+- fix: if the store was emptied, a feature that another process had stored with a new key was written with its old one.
 
 Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0):
 
@@ -121,7 +123,7 @@ text, as FeatureHub reads it, so `1.5` is the version 1.5.0.
 - IP address rules support only IPv4: an IPv6 address or block never matches, "not equals" and "excludes" included.
 - regular expressions are read as JavaScript reads them, as in Edge. `^` and `$` are the ends of the whole value, not of a
 line, and patterns such as `^[\w-.]+$` or `^\k<a>$`, which never matched, now do. Ruby's own syntax, such as `(?i)`,
-never matches. A group's name can have Unicode escapes. One difference is left: `.` and `[^]` match an emoji, which is
+never matches. A group's name can be any JavaScript identifier, Unicode escapes included. One difference is left: `.` and `[^]` match an emoji, which is
 two characters in JavaScript.
 - a date or time that is not real, such as `24:00:00`, never matches.
 - fix: a percentage rollout by an attribute given as an empty list, or as a list of only `false`, `0` or `""`, was worked
@@ -162,6 +164,9 @@ made, and decides.
 - fix: a raw update listener that raised an error kept the update from those registered after it.
 - fix: a repository of your own that builds its context again while it is given that context's features no longer causes
 another request, and one that changes the context during a timed poll no longer waits for the request timeout.
+- fix: with passive polling, a repository of your own that read a feature while it was given features could cause requests
+until Ruby ran out of stack. One that waited for another thread to build the context stopped polling for good. That thread
+now waits for no longer than the request timeout, and the context is built once the repository has the features.
 - fix: polling could keep the features of the previous context, or keep a response it could not read, as it sent their
 ETag again.
 - every 4xx response now stops polling or streaming for good, where only 400 and 404 stopped polling, and the next

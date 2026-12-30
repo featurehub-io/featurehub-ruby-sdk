@@ -40,8 +40,10 @@ module FeatureHub
         # FeatureHub's features that could not be written, or that arrived alone when there was no full set to add them
         # to: a refresh must not take them from the repository
         @unwritten = []
-        # Features FeatureHub has renamed, by id. The version stays the same, so the stored one can have the old key.
-        @renamed = {}
+        # What FeatureHub last sent this process of each feature, by id
+        @sent = {}
+        # Those whose key or type it has changed. The version stays the same, so the stored one can have the old one.
+        @changed = {}
         # Features that could not be removed, as last seen: a stored copy that is no newer counts as not there
         @unremoved = []
         @remembered = 0
@@ -99,7 +101,8 @@ module FeatureHub
 
       def process_update(feature, source)
         follow(source) do
-          note_renamed([feature])
+          note_changed([feature])
+          @sent[feature["id"]] = feature
           @known_features &&= merge_features(@known_features, [feature])
           @unremoved = without(@unremoved, [feature["id"]])
 
@@ -114,6 +117,7 @@ module FeatureHub
           seen = merge_features(seen, [feature]) if feature["id"]
           @known_features &&= without(@known_features, matching_ids(@known_features, feature))
           @unwritten = without(@unwritten, matching_ids(@unwritten, feature))
+          ids_of(seen).each { |id| @sent.delete(id) }
 
           write([], seen) { |stored| matching_ids(stored, feature) }
         end
@@ -258,7 +262,8 @@ module FeatureHub
       end
 
       def write_full_set(features)
-        note_renamed(features)
+        note_changed(features)
+        @sent = ids_and_features(features)
         removed_ids = ids_of(@last_features || []) - ids_of(features)
         # including any that could not be written, which are newer than those stored
         had = @known_features || @unwritten
@@ -304,24 +309,24 @@ module FeatureHub
 
       # The stored features as they would be if no write had been given up
       def with_given_up(stored)
-        with_current_keys(merge_features(without_unremoved(stored), @unwritten))
+        as_changed(merge_features(without_unremoved(stored), @unwritten))
       end
 
-      # Remembers those of FeatureHub's features that this process has seen with another key and the same version
-      def note_renamed(features)
-        seen = [@renamed, *[@known_features, @last_features, @unwritten].map { |held| ids_and_features(held || []) }]
+      # Remembers FeatureHub's features that this process has seen with another key or type at the same version
+      def note_changed(features)
+        seen = [@changed, *[@known_features, @last_features, @unwritten].map { |held| ids_and_features(held || []) }]
         features.each do |feature|
           id = feature["id"]
-          @renamed[id] = feature if seen.any? { |held| renamed?(held[id], feature) }
+          @changed[id] = feature if seen.any? { |held| changed?(held[id], feature) }
         end
       end
 
-      def renamed?(held, feature)
-        !held.nil? && version_of(held) == version_of(feature) && held["key"] != feature["key"]
+      def changed?(held, feature)
+        !held.nil? && version_of(held) == version_of(feature) && %w[key type].any? { |f| held[f] != feature[f] }
       end
 
-      def with_current_keys(features)
-        features.map { |f| renamed?(f, @renamed[f["id"]] || f) ? @renamed[f["id"]] : f }
+      def as_changed(features)
+        features.map { |f| changed?(f, @changed[f["id"]] || f) ? @changed[f["id"]] : f }
       end
 
       def without_unremoved(stored)
@@ -386,7 +391,7 @@ module FeatureHub
         done = exchange do |stored, stored_sha|
           # if nothing is stored, a lone feature must not be taken for the full set
           base = stored || base_when_empty
-          base &&= with_current_keys(base)
+          base &&= as_changed(base)
           features = base && merge_features(without(without_unremoved(base), yield(base)), incoming)
           features unless stored && stored_sha == sha_of(features)
         end
@@ -402,8 +407,8 @@ module FeatureHub
       end
 
       # Called with what is stored, once it has been read or written. The known features are what to write again if the
-      # store loses them. One that has the same version as this process's stays as FeatureHub sent it: the stored one
-      # may be from before it was renamed.
+      # store loses them. One that has the version FeatureHub sent this process stays as it was sent: the stored one may
+      # be from before it was renamed.
       def remember(features, sha)
         @last_sha = sha
         @remembered += 1
@@ -411,9 +416,8 @@ module FeatureHub
         stored = ids_and_features(features)
         # an older copy in the store does not count
         @unwritten = @unwritten.reject { |f| stored[f["id"]] && version_of(stored[f["id"]]) >= version_of(f) }
-        held = ids_and_features(@known_features || [])
         @known_features = with_given_up(features).map do |feature|
-          other = held[feature["id"]]
+          other = @sent[feature["id"]]
           other && version_of(other) == version_of(feature) ? other : feature
         end
       end

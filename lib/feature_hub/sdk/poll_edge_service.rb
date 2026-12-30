@@ -70,7 +70,18 @@ module FeatureHub
       # the request fails, this is closed, or it has waited as long as a request may take; features that arrive after
       # that limit are still used.
       def context_change(new_header)
-        changed = use_context(new_header)
+        started = now
+        # It is held while a repository is given features. An application's own can be waiting for the caller meanwhile.
+        unless enter_context_lock(started)
+          @logger&.warn("featurehub: the repository is still being given features, so the context is built later")
+          return Thread.new { change_later(new_header) }
+        end
+
+        begin
+          changed = use_context(new_header)
+        ensure
+          @context_lock.exit
+        end
         return if !changed && @context_loaded
 
         # An application's own repository, which is being given features, is asking. A timer's request does not hold the
@@ -85,15 +96,16 @@ module FeatureHub
         # this is a listener, called while making a request, which would never end if this waited for it
         return fetch_newest(last_request, @cancel) if @request_lock.mon_owned?
 
-        wait_while { |closed| fetch_newest(last_request, closed) }
+        wait_while(started) { |closed| fetch_newest(last_request, closed) }
       end
 
       def carry_on(header)
         use_context(header)
       end
 
+      # Without the lock, which can be held for as long as a repository takes to use what it is given
       def current_context?(header)
-        @context_lock.synchronize { header == @context.to_s }
+        header == @context.to_s
       end
 
       # For good, though it still fetches the features of a context it is given
@@ -107,9 +119,33 @@ module FeatureHub
 
       private
 
+      def now
+        Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      end
+
+      # Returns whether it is held, which it is not after as long as a request may take, or if this is closed meanwhile
+      def enter_context_lock(started)
+        closed = @cancel
+        until @context_lock.try_enter
+          return false if now - started >= @timeout || (@cancel && !closed)
+
+          sleep(0.01)
+        end
+        true
+      end
+
+      # Whoever built it no longer waits
+      def change_later(header)
+        closed = @cancel
+        changed = use_context(header)
+        fetch_newest(changed ? nil : @last_request, closed) if changed || !@context_loaded
+      rescue StandardError => e
+        @logger&.error("featurehub: unable to fetch the features of a context: #{EdgeUrl.error_kind(e)}")
+      end
+
       # Does the work in a thread, as a request cannot be given up part way. The block is given whether this was already
       # closed.
-      def wait_while
+      def wait_while(started)
         finished = Concurrent::Event.new
         closed = @task_lock.synchronize do
           @waiting << finished
@@ -122,7 +158,7 @@ module FeatureHub
         ensure
           finished.set
         end
-        finished.wait(@timeout)
+        finished.wait([@timeout - (now - started), 0].max)
       ensure
         @task_lock.synchronize { @waiting.delete(finished) }
       end
