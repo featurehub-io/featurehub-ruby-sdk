@@ -103,6 +103,8 @@ module FeatureHub
       # The server alone, to log
       def server(url)
         uri = URI.parse(url)
+        return "a URL that is not valid" unless uri.is_a?(URI::HTTP) && !uri.host.to_s.empty?
+
         "#{uri.scheme}://#{uri.host}:#{uri.port}"
       rescue URI::Error
         "a URL that is not valid"

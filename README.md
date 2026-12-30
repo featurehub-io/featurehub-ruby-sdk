@@ -32,7 +32,7 @@ There are 3 ways to request feature updates via this SDK:
 
 - **Passive polling client (GET request)**
 
-  Requests updates when it starts (`config.init`, or building the first context), and after that only when a feature is asked for and the interval has passed since the last request. Useful for applications that are often idle, or where background threads are a problem.
+  Requests updates when it starts (`config.init`, or building the first context), and after that only when a feature is asked for and the interval has passed since the last request. Calling `config.init` again also makes a request, with the user's current context, if the interval has passed. Useful for applications that are often idle, or where background threads are a problem.
 
 Streaming and active polling run in the background. With passive polling, the call that asks for the feature waits for the request.
 

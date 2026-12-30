@@ -42,12 +42,22 @@ RSpec.describe "what is logged" do
     end
 
     it "nor has anything with #{mode}, if the URL has no http://" do
-      errors = ["omu.co/?token=wonder", "fwend:always@127.0.0.1", "fwend:always@127.0.0.1:1/?token=wonder"].map do |url|
+      urls = ["omu.co/?token=wonder", "fwend:always@127.0.0.1", "fwend:always@127.0.0.1:1/?token=wonder",
+              "fwend:always/path", "fwend:always", "http:/fwend:always@omu.co", "http:fwend:always@omu.co"]
+      errors = urls.map do |url|
         use(url, mode)
       rescue StandardError => e
         e.full_message(highlight: false)
       end
       expect([output.string, *errors].join).not_to match(secret)
+      # the name before the : is not a scheme
+      expect([output.string, *errors].join).not_to include("fwend")
+    end
+
+    it "has only the server with #{mode}, if a password has a / in it" do
+      use("http://127.0.0.1:1/always@omu.co", mode)
+      expect(output.string).to include("http://127.0.0.1:1")
+      expect(output.string).not_to match(/#{secret}|omu/)
     end
 
     it "nor has an error with #{mode}, if the URL is not valid" do

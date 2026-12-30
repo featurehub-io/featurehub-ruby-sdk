@@ -389,6 +389,17 @@ RSpec.describe "connecting to FeatureHub" do
       expect(requests.map { |r| r.headers["if-none-match"] }).to eq([nil, "\"tofu\"", "\"tofu\""])
     end
 
+    # conformance: already-running, for an SDK used directly
+    it "fetches once more if it is initialised again after the interval, and not before" do
+      config.init
+      clock[:at] += 29
+      2.times { config.init }
+      expect(requests.size).to eq(1)
+      clock[:at] += 1
+      2.times { config.init }
+      expect(requests.size).to eq(2)
+    end
+
     it "waits for the interval after a failure too, keeping its features" do
       config.init
       status[:is] = 503
