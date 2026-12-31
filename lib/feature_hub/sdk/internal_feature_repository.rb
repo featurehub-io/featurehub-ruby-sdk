@@ -27,6 +27,33 @@ module FeatureHub
       end
 
       def notify(status, data, source = "unknown"); end
+
+      def connection_failed?
+        false
+      end
+
+      def environment_stale?
+        false
+      end
+
+      def mark_environment_stale; end
+
+      def new_connection; end
+
+      # Called with the header of a context that has been built, before its features are asked for
+      def context_changed(_header); end
+
+      # Called with the header of the context whose features the block gives to the repository
+      def load_for(_header)
+        yield
+      end
+
+      # Whether the features held are those of the context with this header, if it is known whose they are
+      def loaded_for?(_header)
+        true
+      end
+
+      def add_connection_listener(listener = nil, &); end
     end
   end
 end

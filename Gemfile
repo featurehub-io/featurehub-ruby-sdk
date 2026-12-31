@@ -19,6 +19,4 @@ gem "faraday"
 
 gem "murmurhash3", "~> 0.1.7"
 
-gem "sem_version", "~> 2.0.0"
-
 gem "ld-eventsource", "~> 2.6.0"

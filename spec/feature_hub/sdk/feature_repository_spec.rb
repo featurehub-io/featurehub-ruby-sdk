@@ -102,87 +102,124 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       expect(repo.extract_feature_state).to eq(features)
     end
 
-    it "should receive a feature creation and correctly evaluate it" do
-      fs = instance_double(FeatureHub::Sdk::FeatureStateHolder)
-      data = JSON.parse('{"key": "blah"}')
-      expect(FeatureHub::Sdk::FeatureStateHolder).to receive(:new).with(:blah, repo, data).and_return(fs)
-      repo.notify("feature", data)
-      expect(repo.feature("blah")).to eq(fs)
+    def feature(changes = {})
+      { "key" => "tofu", "id" => "char-siu", "version" => 1, "type" => "STRING", "value" => "juad",
+        "l" => false }.merge(changes)
     end
 
-    it "should become not ready if it receives a fail after a success" do
-      data = JSON.parse('{"key": "blah"}')
-      repo.notify("feature", data)
-      expect(repo.ready?).to eq(true)
-      repo.notify("failed", nil)
-      expect(repo.ready?).to eq(false)
+    it "should receive a feature creation and correctly evaluate it" do
+      repo.notify("feature", feature)
+      expect(repo.feature("tofu").string).to eq("juad")
+    end
+
+    %w[failed failure].each do |status|
+      it "should become not ready if it receives #{status} after a success" do
+        repo.notify("feature", feature)
+        expect(repo.ready?).to eq(true)
+        repo.notify(status, nil)
+        expect(repo.ready?).to eq(false)
+        expect(repo.value("tofu")).to eq("juad")
+      end
     end
 
     it "should not try and delete a feature we never created" do
-      data = JSON.parse('{"key": "blah"}')
-      repo.notify("delete_feature", data)
-      expect(FeatureHub::Sdk::FeatureStateHolder).to_not receive(:new)
+      repo.notify("delete_feature", feature)
+      expect(repo.features).to be_empty
     end
 
-    it "should try and delete a feature we did create" do
-      fs = instance_double(FeatureHub::Sdk::FeatureStateHolder)
-      data = JSON.parse('{"key": "blah"}')
-      expect(FeatureHub::Sdk::FeatureStateHolder).to receive(:new).with(:blah, repo, data).and_return(fs)
-      expect(fs).to receive(:update_feature_state).with(nil)
+    it "should no longer have a feature once it is deleted" do
+      data = { "key" => "tofu", "id" => "char-siu", "version" => 1, "type" => "STRING", "value" => "juad",
+               "l" => false }
       repo.notify("feature", data)
       repo.notify("delete_feature", data)
+      aggregate_failures do
+        expect(repo.feature("tofu")).not_to be_exists
+        expect(repo.value("tofu", "uni")).to eq("uni")
+        expect(repo.extract_feature_state).to eq([])
+      end
     end
 
-    it "should allow us to update an existing feature if the version changed" do
-      fs = instance_double(FeatureHub::Sdk::FeatureStateHolder)
-      data = JSON.parse('{"key": "blah", "version": 1}')
-      data2 = JSON.parse('{"key": "blah", "version": 2}')
-      expect(FeatureHub::Sdk::FeatureStateHolder).to receive(:new).with(:blah, repo, data).and_return(fs)
-      expect(fs).to receive(:version).and_return(1).exactly(2).times
-      expect(fs).to receive(:update_feature_state).with(data2)
-      repo.notify("feature", data)
-      repo.notify("feature", data2)
+    it "should replace a feature with a newer version" do
+      repo.notify("feature", feature)
+      repo.notify("feature", feature("version" => 2, "value" => "chago"))
+      expect(repo.value("tofu")).to eq("chago")
     end
 
-    it "should allow us to update the feature if the version is the same but the value changed" do
-      fs = instance_double(FeatureHub::Sdk::FeatureStateHolder)
-      data = JSON.parse('{"key": "blah", "version": 1, "value": true}')
-      data2 = JSON.parse('{"key": "blah", "version": 1, "value": false}')
-      expect(FeatureHub::Sdk::FeatureStateHolder).to receive(:new).with(:blah, repo, data).and_return(fs)
-      expect(fs).to receive(:version).and_return(1).exactly(2).times
-      expect(fs).to receive(:value).and_return(true)
-      expect(fs).to receive(:update_feature_state).with(data2)
-      repo.notify("feature", data)
-      repo.notify("feature", data2)
+    it "should reject an older version" do
+      repo.notify("feature", feature("version" => 2))
+      repo.notify("feature", feature("value" => "chago"))
+      expect(repo.value("tofu")).to eq("juad")
     end
 
-    it "should reject the update if the version hasn't changed" do
-      fs = instance_double(FeatureHub::Sdk::FeatureStateHolder)
-      data = JSON.parse('{"key": "blah", "version": 1, "value": true}')
-      expect(FeatureHub::Sdk::FeatureStateHolder).to receive(:new).with(:blah, repo, data).and_return(fs)
-      expect(fs).to receive(:version).and_return(1).exactly(2).times
-      expect(fs).to receive(:value).and_return(true)
-      repo.notify("feature", data)
-      repo.notify("feature", data)
+    { "value" => "chago", "v" => "strategy-id", "id" => "new-id", "type" => "JSON" }.each do |field, changed|
+      it "should replace a feature with the same version but another #{field}" do
+        repo.notify("feature", feature)
+        repo.notify("feature", feature(field => changed))
+        expect(repo.feature("tofu").feature_state[field]).to eq(changed)
+      end
     end
 
-    it "should reject the update if the new version is less than the existing one" do
-      fs = instance_double(FeatureHub::Sdk::FeatureStateHolder)
-      data = JSON.parse('{"key": "blah", "version": 1, "value": true}')
-      expect(FeatureHub::Sdk::FeatureStateHolder).to receive(:new).with(:blah, repo, data).and_return(fs)
-      expect(fs).to receive(:version).and_return(2).exactly(1).times
-      repo.notify("feature", data)
-      repo.notify("feature", data)
+    it "should not replace a feature with the same one, whatever an interceptor says its value is" do
+      held = feature
+      interceptor = instance_double(FeatureHub::Sdk::ValueInterceptor, intercepted_value: [true, "fwend"])
+      repo.register_interceptor(interceptor)
+      repo.notify("feature", held)
+      repo.notify("feature", feature)
+      expect(repo.feature("tofu").feature_state).to equal(held)
     end
 
-    it "should allow me to get a feature and then update it with data" do
-      fs = instance_double(FeatureHub::Sdk::FeatureStateHolder)
-      expect(FeatureHub::Sdk::FeatureStateHolder).to receive(:new).with(:blah, repo).and_return(fs)
-      expect(fs).to receive(:version).and_return(-1).exactly(2).times
-      repo.feature("blah")
-      data = JSON.parse('{"key": "blah", "version": 1, "value": true}')
-      expect(fs).to receive(:update_feature_state).with(data)
-      repo.notify("feature", data)
+    it "should update a feature that was asked for before it arrived" do
+      holder = repo.feature("tofu")
+      repo.notify("feature", feature)
+      expect(holder.string).to eq("juad")
+    end
+
+    it "should remove features that a full set does not have" do
+      holder = repo.feature("tofu")
+      repo.notify("features", [feature, feature("key" => "chago", "id" => "2")])
+      repo.notify("features", [feature("key" => "chago", "id" => "2")])
+      aggregate_failures do
+        expect(holder).not_to be_exists
+        expect(repo.value("tofu", "uni")).to eq("uni")
+        expect(repo.value("chago")).to eq("juad")
+      end
+    end
+
+    it "should take back a removed feature, even with a lower version" do
+      repo.notify("features", [feature("version" => 5)])
+      repo.notify("features", [])
+      repo.notify("features", [feature("value" => "fiona")])
+      expect(repo.value("tofu")).to eq("fiona")
+    end
+
+    it "should ignore a full set that is not a list" do
+      repo.notify("features", { "tofu" => 1 })
+      expect(repo.ready?).to eq(false)
+      repo.notify("features", [feature])
+      repo.notify("features", "<html>")
+      expect(repo.value("tofu")).to eq("juad")
+    end
+
+    %w[key version type].each do |field|
+      it "should skip a feature with no #{field}, and use the others" do
+        repo.notify("features", [feature.except(field), feature("key" => "chago")])
+        repo.notify("feature", feature(field => nil))
+        aggregate_failures do
+          expect(repo.value("chago")).to eq("juad")
+          expect(repo.feature("tofu")).not_to be_exists
+        end
+      end
+    end
+
+    it "should treat a feature that does not say whether it is locked as unlocked" do
+      repo.notify("features", [feature.except("l"), feature("key" => "chago", "l" => nil)])
+      %w[tofu chago].each do |key|
+        aggregate_failures do
+          expect(repo.feature(key)).to be_exists
+          expect(repo.feature(key).locked?).to eq(false)
+          expect(repo.value(key, "uni")).to eq("juad")
+        end
+      end
     end
   end
 
@@ -313,9 +350,144 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       repo.notify("failed", nil)
     end
 
+    it "delivers updates one at a time, in order" do
+      allow(Concurrent::Future).to receive(:execute).and_call_original
+      received = Queue.new
+      # the earlier an update arrives, the longer it takes
+      allow(listener).to receive(:process_update) do |data, _|
+        sleep((5 - data["version"]) * 0.01)
+        received << data["version"]
+      end
+      versions = (1..5).to_a
+      versions.each do |v|
+        repo.notify("feature", { "key" => "tofu", "version" => v, "type" => "NUMBER", "value" => v }, "streaming")
+      end
+      expect(versions.map { received.pop(timeout: 5) }).to eq(versions)
+    end
+
     it "calls close on all listeners when the repository is closed" do
       expect(listener).to receive(:close)
       repo.close
     end
+  end
+
+  describe "a set read before an update" do
+    let(:repo) { described_class.new }
+    let(:ling) { { "id" => "1", "key" => "ling", "version" => 1, "type" => "STRING", "value" => "juad" } }
+    let(:orm) { ling.merge("id" => "2", "key" => "orm") }
+
+    it "is only applied if there has been no update since" do
+      repo.notify("features", [ling])
+      revision = repo.settled_revision
+      repo.notify("feature", orm)
+      aggregate_failures do
+        expect(repo.notify_unless_changed(revision, [ling], "redis-store")).to eq(false)
+        expect(repo.feature("orm")).to be_exists
+        expect(repo.notify_unless_changed(repo.settled_revision, [ling], "redis-store")).to eq(true)
+        expect(repo.feature("orm")).not_to be_exists
+      end
+    end
+
+    it "is not settled until the raw listeners have been told" do
+      blocker = Queue.new
+      listener = FeatureHub::Sdk::RawUpdateFeatureListener.new
+      listener.define_singleton_method(:process_updates) { |_, _| blocker.pop }
+      repo.register_raw_update_listener(listener)
+      repo.notify("features", [ling])
+      expect(repo.settled_revision).to be_nil
+      blocker << true
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+      sleep(0.01) until repo.settled_revision || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      expect(repo.settled_revision).not_to be_nil
+    end
+  end
+
+  # featurehub-protocol.yaml conformance: recreated-feature
+  describe "a feature that is deleted and made again with the same key" do
+    let(:repo) { described_class.new }
+
+    def ling_orm(id, version, value)
+      { "id" => id, "key" => "ling-orm", "version" => version, "type" => "STRING", "value" => value, "l" => false }
+    end
+
+    def value_after(status, data, source)
+      repo.notify("features", [ling_orm("1", 7, "keep silent")], "streaming")
+      repo.notify(status, data, source)
+      repo.feature("ling-orm").string
+    end
+
+    it "is replaced by a full set from FeatureHub, but only if its id is different" do
+      %w[streaming polling unknown].each do |source|
+        expect(value_after("features", [ling_orm("2", 1, "always wonder")], source)).to eq("always wonder")
+        repo.notify("delete_feature", ling_orm("2", 1, nil), source)
+      end
+      expect(value_after("features", [ling_orm("1", 6, "always wonder")], "streaming")).to eq("keep silent")
+    end
+
+    it "is the highest version, then the last, if the environments of several API keys have the key" do
+      { [7, 1] => "1", [1, 7] => "2", [3, 3] => "2" }.each do |versions, id|
+        repo = described_class.new
+        set = versions.each_with_index.map { |version, i| ling_orm((i + 1).to_s, version, "fiona") }
+        2.times { repo.notify("features", set, "polling") }
+        expect(repo.feature("ling-orm").id).to eq(id)
+      end
+    end
+
+    # featurehub-protocol.yaml conformance: late-delete
+    it "is not removed by a late delete of the old one, which is still passed on" do
+      listener = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener, process_updates: nil)
+      expect(listener).to receive(:delete_feature).with(hash_including("id" => "1"), "streaming")
+      allow(Concurrent::Future).to receive(:execute) { |&block| block.call }
+      repo.register_raw_update_listener(listener)
+      repo.notify("features", [ling_orm("2", 1, "always wonder")], "streaming")
+      repo.notify("delete_feature", ling_orm("1", 8, nil), "streaming")
+      expect(repo.feature("ling-orm").string).to eq("always wonder")
+    end
+
+    it "is removed by a delete with its id, or if either has no id" do
+      [%w[2 2], ["2", nil], [nil, "2"]].each do |held, deleted|
+        repo.notify("features", [ling_orm(held, 1, "always wonder")], "streaming")
+        repo.notify("delete_feature", ling_orm(deleted, 1, nil).compact, "streaming")
+        expect(repo.feature("ling-orm")).not_to be_exists
+      end
+    end
+
+    it "is the last in a store's set" do
+      repo.notify("features", [ling_orm("1", 7, "keep silent"), ling_orm("2", 1, "always wonder")], "redis-store")
+      expect(repo.feature("ling-orm").string).to eq("always wonder")
+    end
+
+    it "is not replaced by a single update, or a store that may be out of date" do
+      expect(value_after("feature", ling_orm("2", 1, "always wonder"), "streaming")).to eq("keep silent")
+      %w[redis-store memcache-store].each do |source|
+        expect(value_after("features", [ling_orm("2", 1, "always wonder")], source)).to eq("keep silent")
+      end
+    end
+  end
+
+  # featurehub-protocol.yaml conformance: lock-only-change
+  it "takes a change of only the lock, at the same version" do
+    repo = described_class.new
+    orm = { "id" => "1", "key" => "orm", "version" => 3, "type" => "STRING", "value" => "tofu", "l" => false }
+    repo.notify("features", [orm], "streaming")
+    repo.notify("features", [orm.merge("l" => true)], "polling")
+    expect(repo.feature("orm")).to be_locked
+    repo.notify("feature", orm, "redis-store")
+    expect(repo.feature("orm")).not_to be_locked
+    repo.notify("feature", orm.merge("l" => true, "version" => 2), "streaming")
+    expect(repo.feature("orm")).not_to be_locked
+  end
+
+  it "gives an update to the other raw listeners if one fails" do
+    allow(Concurrent::Future).to receive(:execute) { |&block| block.call }
+    logger = double(debug: nil, error: nil)
+    repo = described_class.new(nil, logger)
+    failing = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener)
+    allow(failing).to receive(:process_updates).and_raise("Fwend")
+    listener = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener)
+    expect(listener).to receive(:process_updates).with([], "streaming")
+    [failing, listener].each { |l| repo.register_raw_update_listener(l) }
+    repo.notify("features", [], "streaming")
+    expect(logger).to have_received(:error).with(/listener failed: Fwend/)
   end
 end

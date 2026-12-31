@@ -9,7 +9,7 @@ if defined?(PhusionPassenger)
   PhusionPassenger.on_event(:starting_worker_process) do |forked|
     if forked
       puts("process forking, create a new edge instance #{App.settings}")
-      App.settings.fh_config.force_new_edge_service
+      App.settings.fh_config.force_new_edge_service.poll
     end
   end
 end

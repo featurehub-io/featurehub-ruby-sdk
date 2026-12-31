@@ -61,7 +61,9 @@ context.feature("MY_FLAG").boolean
 
 ### Strategy Attribute Matchers
 
-`MatcherRegistry` dispatches to typed matchers based on `field_type`: `BOOLEAN`, `STRING`/`DATE`/`DATE_TIME` (via `StringMatcher`), `NUMBER`, `SEMANTIC_VERSION` (uses `sem_version` gem), `IP_ADDRESS` (CIDR support). All conditions in a strategy must match for the strategy to apply.
+`MatcherRegistry` dispatches to typed matchers based on `field_type`: `BOOLEAN`, `STRING`, `DATE`, `DATETIME`, `NUMBER`, `SEMANTIC_VERSION` (SemVer 2.0.0 and node-semver ranges, in `impl/semantic_version.rb`), `IP_ADDRESS` (IPv4 addresses and blocks, in `impl/ipv4_block.rb`). All conditions in a strategy must match for the strategy to apply.
+
+They follow `specs/rollout-strategies.yaml` 2.0.0 in featurehub-sdk-docs. `spec/fixtures/typescript_golden.json` is a copy of its conformance fixture: change it there first, never here.
 
 ## RBS Type Signatures
 

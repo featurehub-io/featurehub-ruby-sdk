@@ -8,7 +8,7 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
   let(:timer) { instance_double(Concurrent::TimerTask) }
   let(:interval) { 0 }
   let(:logger) { double("logger") }
-  let(:conn) { instance_double(Faraday::Connection) }
+  let(:conn) { instance_double(Faraday::Connection, headers: {}) }
   let(:resp) { instance_double(Faraday::Response) }
 
   context "when polling" do
@@ -35,7 +35,7 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
                                            {},
                                            hash_including("x-featurehub" => "blah"))
                                      .and_throw(Faraday::TimeoutError)
-        expect(logger).to receive(:error).with("featurehub: failed to connect or similar error uncaught throw Faraday::TimeoutError")
+        expect(logger).to receive(:error).with("featurehub: failed to connect or similar error UncaughtThrowError")
 
         expect(timer).to receive(:execute) # starts the next timer going
         expect(repo).not_to receive(:notify)
@@ -58,8 +58,9 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
                                      .and_return(resp)
 
         expect(resp).to receive(:status).and_return(200)
-        expect(resp).to receive(:headers).and_return({}).twice
+        expect(resp).to receive(:headers).and_return({})
         expect(resp).to receive(:body).and_return("[]")
+        expect(repo).to receive(:notify).with("features", [], "polling")
         expect(timer).to receive(:execute)
 
         poller.context_change("blah")
@@ -99,8 +100,10 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
 
       it "should start polling and process a 236 response" do
         expect(resp).to receive(:status).and_return(236)
-        expect(resp).to receive(:headers).and_return({}).twice
+        expect(resp).to receive(:headers).and_return({})
         expect(resp).to receive(:body).and_return("[]")
+        expect(repo).to receive(:notify).with("features", [], "polling")
+        expect(repo).to receive(:mark_environment_stale)
         expect(timer).to receive(:shutdown)
 
         poller.poll
@@ -115,13 +118,19 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
         expect(poller.cancel).to eq(false)
       end
 
-      it "should cancel on a 404" do
-        expect(resp).to receive(:status).and_return(404)
-        expect(repo).to receive(:notify).with("failed", nil, "polling")
-        expect(logger).to receive(:error)
-        expect(timer).to receive(:shutdown)
-        poller.poll
-        expect(poller.cancel).to eq(true)
+      [400, 401, 403, 404, 429].each do |status|
+        it "should stop for good on a #{status}" do
+          expect(resp).to receive(:status).and_return(status).at_least(:once)
+          expect(repo).to receive(:notify).with("failed", nil, "polling")
+          expect(logger).to receive(:error)
+          expect(timer).to receive(:shutdown)
+          poller.poll
+          expect(poller.cancel).to eq(true)
+          expect(poller.stopped).to eq(true)
+
+          poller.poll
+          poller.context_change("country=bangkok")
+        end
       end
 
       context "should start polling and process a 200 response" do
@@ -132,11 +141,12 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
 
         context "with an etag header" do
           before do
-            expect(resp).to receive(:headers).and_return({ "etag" => "abcd" }).twice
+            expect(resp).to receive(:headers).and_return({ "etag" => "abcd" })
           end
 
           it "and no data" do
             expect(resp).to receive(:body).and_return("[]")
+            expect(repo).to receive(:notify).with("features", [], "polling")
 
             poller.poll
 
@@ -144,46 +154,182 @@ RSpec.describe FeatureHub::Sdk::PollingEdgeService do
           end
         end
 
-        context "with an cache control header" do
-          it "that does not contain max-age" do
-            expect(resp).to receive(:headers)
-              .and_return({ "cache-control" => "no-store, no-age, bark, bark, bark" })
-              .at_least(:once)
-            expect(resp).to receive(:body).and_return("[]")
+        it "does not change the interval for a cache control header" do
+          expect(resp).to receive(:headers).and_return({ "cache-control" => "no-store, max-age=24" })
+          expect(resp).to receive(:body).and_return("[]")
+          expect(repo).to receive(:notify).with("features", [], "polling")
 
-            poller.poll
+          poller.poll
 
-            expect(poller.interval).to eq(interval)
-          end
-
-          it "and the timer is created with it and its interval is set correctly" do
-            expect(resp).to receive(:headers)
-              .and_return({ "cache-control" => "no-store, max-age=24, bark, bark, bark" })
-              .at_least(:once)
-            expect(resp).to receive(:body).and_return("[]")
-            expect(timer).to receive(:execution_interval=).with(24)
-
-            poller.poll
-          end
+          expect(poller.interval).to eq(interval)
         end
 
         context "with no headers" do
           before do
-            expect(resp).to receive(:headers).and_return({}).twice
+            expect(resp).to receive(:headers).and_return({})
           end
 
           it "and no data" do
             expect(resp).to receive(:body).and_return("[]")
+            expect(repo).to receive(:notify).with("features", [], "polling")
 
             poller.poll
           end
 
-          it "and have environments" do
-            expect(resp).to receive(:body).and_return('[{"features": []}, {"features": []}]')
-            expect(repo).to receive(:notify).with("features", [], "polling").twice
+          it "and gives the features of every environment as one set" do
+            expect(resp).to receive(:body)
+              .and_return('[{"features": [{"key": "ling"}]}, null, {"id": "isaan"}, {"features": [{"key": "orm"}]}]')
+            expect(repo).to receive(:notify).with("features", [{ "key" => "ling" }, { "key" => "orm" }], "polling").once
             poller.poll
           end
         end
+      end
+    end
+
+    describe "etags" do
+      let(:interval) { 20 }
+      let(:sent) { [] }
+
+      def reply(body, etag, status = 200)
+        instance_double(Faraday::Response, status: status, headers: { "etag" => etag }.compact, body: body)
+      end
+
+      def replies(*responses)
+        allow(conn).to receive(:get) do |_, _, headers|
+          sent << headers["if-none-match"]
+          response = responses.shift
+          response.respond_to?(:call) ? response.call : response
+        end
+      end
+
+      before do
+        allow(timer).to receive(:execute)
+        allow(logger).to receive(:error)
+        allow(repo).to receive(:notify)
+      end
+
+      it "keeps an etag while nothing changes, and drops it for a new context" do
+        replies(reply("[]", "ling"), reply("", nil, 304), reply("", nil, 503), reply("[]", "orm"))
+        poller.context_change("country=isaan")
+        2.times { poller.send(:get_updates) }
+        expect(poller.etag).to eq("ling")
+        poller.context_change("country=bangkok")
+        expect(sent).to eq([nil, "ling", "ling", nil])
+        expect(poller.etag).to eq("orm")
+      end
+
+      ["<html>", '{"features": []}', '["fwend"]', '[{"features": {}}]', '[{"features": false}]'].each do |body|
+        it "does not keep the etag of #{body}, which it cannot use" do
+          replies(reply(body, "ling"))
+          poller.poll
+          expect(poller.etag).to be_nil
+          expect(repo).not_to have_received(:notify)
+        end
+      end
+
+      it "does not keep an etag if the context changes as the features are applied" do
+        replies(reply("[]", "ling"), reply("[]", "orm"))
+        changer = nil
+        changing = Queue.new
+        allow(poller).to receive(:enter_context_lock).and_wrap_original do |original, *args|
+          changing << true
+          original.call(*args)
+        end
+        allow(repo).to receive(:notify) do
+          next if changer
+
+          changing.clear
+          changer = Thread.new { poller.context_change("country=bangkok") }
+          # it has to wait for the features and etag of the old context
+          expect([changing.pop(timeout: 5), changer.join(0.1)]).to eq([true, nil])
+        end
+        poller.context_change("country=isaan")
+        changer.join
+        expect(sent).to eq([nil, nil])
+        expect(poller.etag).to eq("orm")
+      end
+
+      it "does not keep an etag if a repository changes the context while it is given the features" do
+        replies(reply("[]", "ling"), reply("[]", "orm"))
+        changed = false
+        allow(repo).to receive(:notify) do
+          next if changed
+
+          changed = true
+          poller.context_change("country=bangkok")
+        end
+        poller.context_change("country=isaan")
+        expect(sent).to eq([nil, nil])
+        expect(poller.etag).to eq("orm")
+      end
+
+      # by a context's request, and by the timer's
+      %i[build timer].each do |how|
+        def arrive(how)
+          return poller.context_change("country=isaan") if how == :build
+
+          poller.carry_on("country=isaan")
+          poller.send(:get_updates)
+        end
+
+        it "makes no request for a context whose features a repository is being given: #{how}" do
+          replies(*Array.new(5) { |i| reply("[]", "ling #{i}") })
+          given = 0
+          allow(repo).to receive(:notify) do
+            given += 1
+            poller.context_change("country=isaan") if given < 5
+          end
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          arrive(how)
+          expect([sent, given, poller.etag]).to eq([[nil], 1, "ling 0"])
+          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 3
+        end
+
+        it "makes one if the repository has changed the context, or changed it back: #{how}" do
+          replies(*Array.new(5) { |i| reply("[]", "ling #{i}") })
+          changes = ["country=isaan", "country=bangkok"]
+          allow(repo).to receive(:notify) { poller.context_change(changes.pop) if changes.any? }
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          arrive(how)
+          expect([sent, poller.etag]).to eq([[nil, nil, nil], "ling 2"])
+          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 3
+        end
+      end
+
+      # nothing says that the other thread is not one of the application's, which has to wait for the features
+      { "the same" => "country=isaan", "another" => "country=bangkok" }.each do |which, header|
+        it "does not wait for ever for a repository that waits for another thread to build #{which} context" do
+          poller.instance_variable_set(:@timeout, 0.2)
+          allow(logger).to receive(:warn)
+          replies(*Array.new(3) { |i| reply("[]", "ling #{i}") })
+          given = 0
+          allow(repo).to receive(:notify) do
+            given += 1
+            Thread.new { poller.context_change(header) }.join(5) || raise("it still waits") if given == 1
+          end
+          poller.context_change("country=isaan")
+          500.times { poller.current_context?(header) && poller.etag ? break : sleep(0.01) }
+          changes = which == "another" ? 1 : 0
+          expect([poller.current_context?(header), poller.etag, given]).to eq([true, "ling #{changes}", 1 + changes])
+          expect(logger).to have_received(:warn).once
+        end
+      end
+
+      it "makes one if the last request for the context failed" do
+        replies(reply("", nil, 503), reply("[]", "orm"))
+        2.times { poller.context_change("country=isaan") }
+        expect([sent.size, poller.etag]).to eq([2, "orm"])
+      end
+
+      it "drops a reply for a context that has since changed" do
+        old = lambda do
+          poller.context_change("country=bangkok")
+          reply('[{"features": [{"key": "ling"}]}]', "ling")
+        end
+        replies(old, reply('[{"features": [{"key": "orm"}]}]', "orm"))
+        poller.context_change("country=isaan")
+        expect(poller.etag).to eq("orm")
+        expect(repo).to have_received(:notify).once.with("features", [{ "key" => "orm" }], "polling")
       end
     end
   end

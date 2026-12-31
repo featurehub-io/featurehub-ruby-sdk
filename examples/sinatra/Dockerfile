@@ -20,7 +20,10 @@ COPY examples/sinatra/conf/nsswitch.conf /etc/nsswitch.conf
 COPY examples/sinatra/conf/nginx.conf /etc/nginx/nginx.conf
 ADD . /app/featurehub
 WORKDIR /app/featurehub
-RUN rm Gemfile Gemfile.lock && cd examples/sinatra && bundle config set --local deployment 'true' --without 'development test' path 'vendor/bundle'
+RUN rm Gemfile Gemfile.lock && cd examples/sinatra && \
+    bundle config set --local deployment true && \
+    bundle config set --local without 'development test' && \
+    bundle config set --local path vendor/bundle
 RUN cd /app/featurehub/examples/sinatra && cat .bundle/config && mkdir logs
 RUN cd /app/featurehub/examples/sinatra && bundle install
 RUN chown -R nobody /app

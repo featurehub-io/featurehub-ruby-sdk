@@ -1,0 +1,383 @@
+# frozen_string_literal: true
+
+# feature-store.yaml repository_rules.store-set-with-nothing-valid and redis_store.attach.like_attaching. Needs
+# client, config, store, seed, stored, feature, ling, orm, tofu, store_text, empty, and break_reads and break_writes,
+# which make every read or write fail until the block they return is called.
+RSpec.shared_examples "a store that can be damaged, or out of reach" do
+  let(:repository) { config.repository }
+  let(:events) { [] }
+
+  def held
+    repository.extract_feature_state.map { |f| f["id"] }.sort
+  end
+
+  it "has no timer if it is closed while it is being created" do
+    seed([ling])
+    allow(timer).to receive(:execute) { events << :execute }
+    allow(timer).to receive(:shutdown) { events << :shutdown }
+    # the config's listener is the store
+    allow(repository).to receive(:notify_unless_changed).and_wrap_original do |original, *args|
+      repository.instance_variable_get(:@raw_listeners).first.close
+      original.call(*args)
+    end
+    store
+    expect(events).to eq(%i[execute shutdown])
+    expect(store).not_to be_connected
+  end
+
+  ["[{}]", "[null]", "[7]", '[{"id":"ling","version":2}]'].each do |text|
+    it "changes nothing for #{text}, and loads the set once it is repaired" do
+      seed([ling, orm])
+      store
+      store_text.call(text)
+      store.send(:check_for_updates)
+      expect(held).to eq(%w[ling orm])
+      seed([feature("ling", 2)])
+      store.send(:check_for_updates)
+      expect(held).to eq(%w[ling])
+    end
+
+    it "does not become ready with #{text}, and a write replaces all of it" do
+      store_text.call(text)
+      store
+      expect(repository).not_to be_ready
+      repository.notify("features", [ling], "polling")
+      expect(stored).to eq([ling])
+    end
+  end
+
+  # and featurehub-protocol.yaml conformance version-not-a-number
+  it "skips only what is not a feature" do
+    store_text.call(JSON.generate([nil, ling, {}, orm.merge("version" => "5"), tofu.merge("version" => "kwong")]))
+    store
+    expect([held, repository.ready?]).to eq([%w[ling], true])
+  end
+
+  { "a refresh" => ["refresh"], "an update" => ["feature", { "id" => "orm", "version" => 2 }],
+    "a deletion" => ["delete_feature", { "id" => "tofu", "version" => 1 }] }.each do |name, (how, changed)|
+    it "removes what FeatureHub's set left out while the store was out of reach, when first read by #{name}" do
+      seed([ling, orm])
+      repair = break_reads
+      store
+      repository.notify("features", [orm, tofu], "polling")
+      repair.call
+      changed &&= feature(changed["id"], changed["version"])
+      changed ? repository.notify(how, changed, "polling") : store.send(how)
+      store.send(:refresh)
+      expect(held).to eq(name == "a deletion" ? %w[orm] : %w[orm tofu])
+      expect(stored.map { |f| f["id"] }.sort).to eq(held)
+    end
+  end
+
+  it "does not bring back what FeatureHub's first set left out, if the store can be read again but not written" do
+    seed([ling, orm])
+    repair_reads = break_reads
+    store
+    repository.notify("features", [ling], "polling")
+    repair_reads.call
+    repair_writes = break_writes
+    2.times { store.send(:refresh) }
+    expect([held, stored.size]).to eq([%w[ling], 2])
+    repair_writes.call
+    store.send(:refresh)
+    expect([held, stored]).to eq([%w[ling], [ling]])
+  end
+
+  it "does not bring it back if only the very first read fails, either" do
+    seed([ling, orm])
+    repository.notify("features", [ling], "polling")
+    repair = break_reads
+    # it says so before anything reads again
+    allow(logger).to receive(:error) { repair.call }
+    store
+    expect(logger).to have_received(:error).once
+    expect(held).to eq(%w[ling])
+    store.send(:refresh)
+    expect([held, stored]).to eq([%w[ling], [ling]])
+  end
+
+  it "merges a lone feature that arrived while the store was out of reach" do
+    seed([ling, orm])
+    repair = break_reads
+    store
+    repository.notify("feature", tofu, "polling")
+    repair.call
+    store.send(:refresh)
+    expect(held).to eq(%w[ling orm tofu])
+  end
+
+  it "keeps a single feature that came before anything was stored, once another process stores a full set" do
+    store
+    repository.notify("feature", orm, "polling")
+    expect(stored).to be_nil
+    seed([ling])
+    2.times { store.send(:refresh) }
+    expect(held).to eq(%w[ling orm])
+    seed([ling, feature("orm", 2)])
+    store.send(:refresh)
+    expect(repository.feature("orm_key").version).to eq(2)
+    repository.notify("delete_feature", feature("orm", 3), "polling")
+    expect(stored).to eq([ling])
+  end
+
+  { "a failed write" => 3, "a write with nothing stored" => 0 }.each do |what, version|
+    it "removes, and does not store again, what another process stored and then deleted after #{what}" do
+      seed([ling]) if version.positive?
+      store
+      repair = break_writes if version.positive?
+      repository.notify("feature", orm, "polling")
+      repair&.call
+      [[ling, feature("orm", 1 + version)], [ling]].each do |features|
+        seed(features)
+        store.send(:refresh)
+        expect(held).to eq(features.map { |f| f["id"] })
+      end
+      empty.call
+      repository.notify("feature", tofu, "polling")
+      expect(stored).to eq([ling, tofu])
+    end
+  end
+
+  it "keeps an update that could not be written while what is stored is older" do
+    seed([ling, orm])
+    store
+    repair = break_writes
+    repository.notify("feature", feature("orm", 3), "polling")
+    repair.call
+    seed([ling, feature("orm", 2)])
+    2.times { store.send(:refresh) }
+    expect(repository.feature("orm_key").version).to eq(3)
+  end
+
+  # FeatureHub does not give a renamed feature a new version, so on its own it is not a reason to write
+  describe "that has a feature from before it was renamed" do
+    let(:renamed) { ling.merge("key" => "sirilak") }
+
+    it "is given a new type too" do
+      retyped = ling.merge("type" => "BOOLEAN", "value" => true)
+      store
+      repository.notify("features", [ling, orm], "polling")
+      repository.notify("feature", retyped, "polling")
+      expect(stored).to contain_exactly(ling, orm)
+      repository.notify("feature", feature("orm", 2), "polling")
+      expect(stored).to contain_exactly(retyped, feature("orm", 2))
+    end
+
+    # feature-store.yaml redis_store.refresh_keeps_renames: only what FeatureHub has sent this process stays as it was
+    [false, true].each do |sent|
+      it "is written to an emptied store with #{sent ? "the key FeatureHub sent" : "another process's new one"}" do
+        seed([ling, orm])
+        store
+        repository.notify("features", [ling, orm], "polling") if sent
+        seed([renamed, feature("orm", 2)])
+        store.send(:refresh)
+        empty.call
+        repository.notify("feature", tofu, "polling")
+        expect(stored_keys).to eq("ling" => sent ? "ling_key" : "sirilak", "orm" => "orm_key", "tofu" => "tofu_key")
+      end
+    end
+
+    def stored_keys
+      stored.to_h { |f| [f["id"], f["key"]] }
+    end
+
+    { "a full set" => ["features", :itself], "a single update" => ["feature", :first] }.each do |how, (type, part)|
+      it "is given the new key by the next write, if the rename came by #{how}" do
+        store
+        repository.notify("features", [ling, orm], "polling")
+        repository.notify(type, [renamed, orm].public_send(part), "polling")
+        expect(stored_keys).to eq("ling" => "ling_key", "orm" => "orm_key")
+        repository.notify("feature", feature("orm", 2), "polling")
+        expect(stored_keys).to eq("ling" => "sirilak", "orm" => "orm_key")
+        repository.notify("feature", ling, "polling")
+        repository.notify("feature", feature("orm", 3), "polling")
+        expect(stored_keys).to eq("ling" => "ling_key", "orm" => "orm_key")
+      end
+    end
+
+    it "is given it if FeatureHub had renamed it before this process started" do
+      seed([ling, orm])
+      store
+      repository.notify("features", [renamed, orm], "polling")
+      repository.notify("feature", feature("orm", 2), "polling")
+      expect(stored_keys).to eq("ling" => "sirilak", "orm" => "orm_key")
+    end
+
+    it "keeps another process's new key, if FeatureHub has not told this one" do
+      store
+      repository.notify("features", [ling, orm], "polling")
+      seed([renamed, orm])
+      repository.notify("feature", feature("orm", 2), "polling")
+      expect(stored_keys).to eq("ling" => "sirilak", "orm" => "orm_key")
+    end
+
+    it "is not given one that FeatureHub has already changed back" do
+      store
+      repository.notify("features", [ling, orm], "polling")
+      [renamed, ling].each { |f| repository.notify("feature", f, "polling") }
+      repository.notify("feature", feature("orm", 2), "polling")
+      expect(stored_keys).to eq("ling" => "ling_key", "orm" => "orm_key")
+    end
+
+    it "keeps the old key if it is changed back before any of it can be stored" do
+      seed([orm])
+      store
+      repair = break_writes
+      [ling, renamed, ling].each { |f| repository.notify("feature", f, "polling") }
+      repair.call
+      seed([orm, tofu])
+      store.send(:refresh)
+      expect(repository.extract_feature_state).to contain_exactly(ling, orm, tofu)
+      repository.notify("features", [ling, orm], "polling")
+      expect(stored_keys).to eq("ling" => "ling_key", "orm" => "orm_key")
+    end
+
+    it "has the new key in the repository, if it was renamed before it could be stored" do
+      store
+      [ling, renamed].each { |f| repository.notify("feature", f, "polling") }
+      seed([orm])
+      store.send(:refresh)
+      expect(repository.extract_feature_state).to contain_exactly(renamed, orm)
+    end
+
+    it "keeps the key of a newer version" do
+      store
+      repository.notify("features", [ling, orm], "polling")
+      repository.notify("features", [renamed, orm], "polling")
+      seed([feature("ling", 2).merge("key" => "kornaphat"), orm])
+      repository.notify("feature", feature("orm", 2), "polling")
+      expect(stored_keys).to eq("ling" => "kornaphat", "orm" => "orm_key")
+    end
+
+    it "loses it if FeatureHub deletes it by its new key" do
+      store
+      repository.notify("features", [ling, orm], "polling")
+      repository.notify("features", [renamed, orm], "polling")
+      repository.notify("delete_feature", { "key" => "sirilak" }, "polling")
+      expect(stored).to eq([orm])
+    end
+  end
+
+  # write_given_up: the first of these is stored, and the second is what FeatureHub sent while writes failed
+  describe "after a write that failed" do
+    before do
+      seed([ling])
+      store
+      repair = break_writes
+      repository.notify("feature", unwritten, "polling")
+      repair.call
+    end
+
+    context "of a newer version than FeatureHub's next full set has" do
+      let(:unwritten) { feature("ling", 5, "always wonder") }
+
+      it "writes the newer one, which the repository has kept" do
+        repository.notify("features", [ling], "polling")
+        expect(repository.feature("ling_key").version).to eq(5)
+        expect(stored).to eq([unwritten])
+        store.send(:refresh)
+        expect(repository.feature("ling_key").version).to eq(5)
+      end
+    end
+
+    # feature-store.yaml redis_store.on_update.full_set_with_older
+    context "of a newer version, with a store that is then emptied, or a set that has it with another key" do
+      let(:unwritten) { feature("ling", 5, "always wonder") }
+
+      it "writes the newer one to the empty store" do
+        empty.call
+        repository.notify("features", [ling], "polling")
+        expect(stored).to eq([unwritten])
+      end
+
+      it "writes the one with the new key, as it has been renamed" do
+        renamed = feature("ling", 2).merge("key" => "sirilak")
+        repository.notify("features", [renamed], "polling")
+        expect(stored).to eq([renamed])
+        store.send(:refresh)
+        expect([repository.value("sirilak"), repository.value("ling_key")]).to eq(["kwong pastry", nil])
+      end
+    end
+
+    context "of a feature that another process then stores, and FeatureHub's next full set leaves out" do
+      let(:unwritten) { orm }
+
+      it "removes it, but not a newer one, nor one this process never had" do
+        seed([ling, orm, tofu])
+        repository.notify("features", [ling], "polling")
+        expect(stored.map { |f| f["id"] }.sort).to eq(%w[ling tofu])
+        store.send(:refresh)
+        expect(held).to eq(%w[ling tofu])
+      end
+
+      it "keeps a newer one" do
+        seed([ling, feature("orm", 2)])
+        repository.notify("features", [ling], "polling")
+        expect(stored.map { |f| f["id"] }.sort).to eq(%w[ling orm])
+      end
+    end
+  end
+
+  # redis_store.attach.on_error.first_write_given_up, conformance: store-first-write-given-up
+  describe "whose first write is given up" do
+    def refresh
+      store.send(:refresh)
+    end
+
+    %w[before while].each do |moment|
+      it "tries it again at each refresh, and loads nothing until then, for a set sent #{moment} it could be read" do
+        seed([ling, orm])
+        repair_writes = break_writes
+        repair_reads = break_reads if moment == "before"
+        repository.notify("features", [ling], "polling") if moment == "while"
+        store
+        repository.notify("features", [ling], "polling") if moment == "before"
+        repair_reads&.call
+        2.times { refresh }
+        expect([stored, held]).to eq([[ling, orm], %w[ling]])
+        seed([ling, orm, tofu])
+        repair_writes.call
+        2.times { refresh }
+        expect([stored.map { |f| f["id"] }.sort, held]).to eq([%w[ling tofu]] * 2)
+        empty.call
+        refresh
+        expect(stored).to be_nil
+      end
+    end
+
+    it "loads what is stored if only a single feature has arrived" do
+      seed([ling, orm])
+      break_writes
+      repair_reads = break_reads
+      store
+      repository.notify("feature", feature("ling", 5), "polling")
+      repair_reads.call
+      refresh
+      expect([held, repository.feature("ling_key").version]).to eq([%w[ling orm], 5])
+    end
+  end
+
+  # redis_store.on_update.before_a_full_set
+  it "keeps a single feature that came before the first full set, if it is newer" do
+    newer = feature("ling", 5)
+    store
+    repository.notify("feature", newer, "polling")
+    repository.notify("feature", tofu, "polling")
+    repository.notify("delete_feature", tofu, "polling")
+    expect(stored).to be_nil
+    repository.notify("features", [ling, tofu], "polling")
+    expect(repository.feature("ling_key").version).to eq(5)
+    expect(stored).to contain_exactly(newer, tofu)
+  end
+
+  it "writes nothing more once it is closed, though it was never read" do
+    seed([ling])
+    repair = break_reads
+    store
+    repository.notify("features", [orm], "polling")
+    repair.call
+    store.close
+    store.send(:refresh)
+    expect(stored).to eq([ling])
+  end
+end
