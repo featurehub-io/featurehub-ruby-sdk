@@ -1,0 +1,272 @@
+# frozen_string_literal: true
+
+require "json"
+require_relative "../../support/fake_edge"
+
+# featurehub-protocol.yaml transport.replaced_connection.starts_afresh, conformance: replaced-connection-starts-afresh.
+# There is one user, whose plan changes.
+RSpec.describe "a connection that replaces one that has stopped for good" do
+  let(:status) { { is: 200 } }
+  let(:value) { { is: "ling" } }
+  let(:version) { { is: 5 } }
+  let(:edge) do
+    FakeEdge.new do |request|
+      plan = request.headers["x-featurehub"]
+      feature = { id: "1", key: "shop", version: version[:is], type: "STRING", value: "#{value[:is]} #{plan}",
+                  l: false }
+      [status[:is], {}, JSON.generate([{ features: [feature] }])]
+    end
+  end
+  let(:config) { FeatureHub::Sdk::FeatureHubConfig.new(edge.url, ["omuco/isaan/ling"]) }
+  let(:context) { config.new_context.attribute_value("plan", "free") }
+  let(:told) { [] }
+
+  after do
+    config.close
+    edge.close
+  end
+
+  def sent
+    edge.requests.map { |request| request.headers["x-featurehub"] }
+  end
+
+  def flags
+    [config.connection_failed?, config.environment_stale?]
+  end
+
+  ways = { "force_new_edge_service" => ->(config, _) { config.force_new_edge_service.poll },
+           "another provider" => lambda do |config, _|
+             provider = config.edge_service_provider
+             config.edge_service_provider(->(*args) { provider.call(*args) })
+             config.init
+           end,
+           "another mode" => lambda do |config, mode|
+             other = %i[use_polling_edge_service use_passive_polling_edge_service] - [mode]
+             config.public_send(other.first, 30)
+             config.force_new_edge_service.poll
+           end }
+
+  %i[use_polling_edge_service use_passive_polling_edge_service].product(ways.to_a).each do |mode, (name, replace)|
+    describe "by #{name}, with #{mode}" do
+      before do
+        config.public_send(mode, 30)
+        2.times { |i| config.add_connection_listener { |event| told << [i, event] } }
+      end
+
+      { 403 => :connection_failed, 236 => :environment_stale }.each do |code, event|
+        it "is not stopped by its #{code}, and is told of again if it stops too" do
+          context.build
+          status[:is] = code
+          config.force_new_edge_service.poll
+          expect(flags).to eq([code == 403, code == 236])
+          during = nil
+          allow(config.repository).to receive(:new_connection).and_wrap_original do |original, *args, &block|
+            original.call(*args, &block).tap { during = [flags, config.repository.value("shop")] }
+          end
+          status[:is] = 200
+          value[:is] = "orm"
+          replace.call(config, mode)
+          expect(during).to eq([[false, false], "ling plan=free"])
+          expect([flags, config.repository.ready?,
+                  context.string("shop")]).to eq([[false, false], true, "orm plan=free"])
+          before = sent.size
+          expect(context.attribute_value("plan", "paid").build.string("shop")).to eq("orm plan=paid")
+          expect(sent.drop(before)).to eq(["plan=paid"])
+          expect(told).to eq([[0, event], [1, event]])
+
+          status[:is] = code
+          replace.call(config, mode)
+          expect(flags).to eq([code == 403, code == 236])
+          expect(told).to eq([[0, event], [1, event]] * 2)
+        end
+      end
+
+      it "first asks for the plan that was changed while there was none" do
+        context.build
+        status[:is] = 403
+        config.force_new_edge_service.poll
+        context.attribute_value("plan", "paid").build
+        status[:is] = 200
+        # another plan's features are used even if their versions are lower
+        version[:is] = 2
+        before = sent.size
+        replace.call(config, mode)
+        expect(context.string("shop")).to eq("ling plan=paid")
+        expect(sent.drop(before)).to eq(["plan=paid"])
+      end
+
+      it "becomes ready if the first was rejected before there were any features" do
+        status[:is] = 403
+        context.build
+        expect([config.connection_failed?, config.repository.ready?]).to eq([true, false])
+        status[:is] = 200
+        replace.call(config, mode)
+        expect([config.connection_failed?, config.repository.ready?]).to eq([false, true])
+      end
+    end
+  end
+
+  it "changes nothing if it cannot be made, and an application can still make one" do
+    config.use_polling_edge_service(30)
+    context.build
+    status[:is] = 403
+    provider = config.edge_service_provider
+    config.add_connection_listener do |event|
+      told << [0, event]
+      config.edge_service_provider(->(*) { raise ArgumentError, "Fwend" })
+      config.init
+    rescue ArgumentError
+      told << :not_made
+    end
+    config.add_connection_listener { |event| told << [1, event] }
+    config.force_new_edge_service.poll
+    expect(told).to eq([[0, :connection_failed], :not_made, [1, :connection_failed]])
+    expect(config.connection_failed?).to be(true)
+
+    status[:is] = 200
+    config.edge_service_provider(provider)
+    config.init
+    expect([flags, config.repository.ready?]).to eq([[false, false], true])
+  end
+
+  # An application's own provider can return the same object each time
+  describe "with the application's own edge service, the same one each time" do
+    let(:own) do
+      Class.new(FeatureHub::Sdk::EdgeService) do
+        attr_accessor :shop, :header
+
+        def poll
+          feature = { "id" => "1", "key" => "shop", "version" => 1, "type" => "STRING", "value" => shop }
+          shop ? notify_features("features", [feature], "own", header.to_s) : notify_failed("failed", "own")
+        end
+
+        def context_change(new_header)
+          self.header = new_header
+          poll
+        end
+
+        def carry_on(new_header) = self.header = new_header
+      end
+    end
+
+    %w[omuco/isaan/ling omuco/isaan/ling*orm].each do |key|
+      it "uses its features when it replaces itself, with #{key.include?("*") ? "client" : "server"} evaluation" do
+        service = nil
+        config = FeatureHub::Sdk::FeatureHubConfig.new(edge.url, [key], nil, lambda { |*args|
+          service ||= own.new(*args)
+        })
+        config.get_or_create_edge_service.shop = "char-siu"
+        context = config.new_context.attribute_value("plan", "free").build
+        config.init
+        expect(context.string("shop")).to eq("char-siu")
+
+        service.shop = nil
+        service.poll
+        expect(config).to be_connection_failed
+
+        service.shop = "tofu"
+        service.header = "" if key.include?("*")
+        expect(config.force_new_edge_service).to be(service)
+        service.poll
+        expect([config.connection_failed?, config.repository.ready?,
+                context.string("shop")]).to eq([false, true, "tofu"])
+      ensure
+        config&.close
+      end
+    end
+  end
+
+  it "is given the plan that was being changed as it was made" do
+    config.use_polling_edge_service(30)
+    context.build
+    replaced = false
+    # after the change began, and before anyone else could know of it
+    allow(context).to receive(:check_user).and_wrap_original do |original|
+      original.call
+      config.force_new_edge_service unless replaced
+      replaced = true
+    end
+    expect(context.attribute_value("plan", "paid").build.string("shop")).to eq("ling plan=paid")
+    expect([config.repository.ready?, sent.last]).to eq([true, "plan=paid"])
+  end
+
+  describe "when a change of plan was put off" do
+    let(:service) { config.get_or_create_edge_service }
+
+    before do
+      config.use_polling_edge_service(30)
+      context.build
+    end
+
+    # Puts it off as if the repository were still being given features
+    def put_off(plan)
+      deferred = nil
+      allow(service).to receive(:enter_context_lock).and_return(false)
+      allow(service).to receive(:change_later).and_wrap_original do |original, *args|
+        deferred = -> { original.call(*args) }
+      end
+      context.attribute_value("plan", plan).build
+      wait_until { deferred }
+      allow(service).to receive(:enter_context_lock).and_call_original
+      deferred
+    end
+
+    def wait_until
+      100.times { yield ? break : sleep(0.01) }
+    end
+
+    it "is made" do
+      put_off("paid").call
+      expect(context.string("shop")).to eq("ling plan=paid")
+    end
+
+    it "is not made once there has been another" do
+      deferred = put_off("paid")
+      context.attribute_value("plan", "trial").build
+      deferred.call
+      expect([context.string("shop"), config.repository.ready?]).to eq(["ling plan=trial", true])
+      expect(sent).to eq(["plan=free", "plan=trial"])
+    end
+
+    it "is not made by a connection that has been replaced" do
+      deferred = put_off("paid")
+      config.force_new_edge_service
+      context.attribute_value("plan", "trial").build
+      deferred.call
+      expect([context.string("shop"), config.repository.ready?]).to eq(["ling plan=trial", true])
+    end
+  end
+
+  # as the README describes
+  it "uses the features of the application's own edge service, without the user's context being built again" do
+    own = Class.new(FeatureHub::Sdk::EdgeService) do
+      def poll = fetch(@header.to_s)
+
+      def context_change(header) = fetch(header)
+
+      def carry_on(header) = @header = header
+
+      def fetch(header)
+        feature = { "id" => "1", "key" => "shop", "version" => 1, "type" => "STRING", "value" => "tofu #{header}" }
+        repository.receiver_for(header).notify("features", [feature], "own")
+      end
+    end
+    config.edge_service_provider(->(*args) { own.new(*args) })
+    context.build
+    expect(context.string("shop")).to eq("tofu plan=free")
+    expect(config.force_new_edge_service.poll).to be(true)
+    expect([config.repository.ready?, context.string("shop")]).to eq([true, "tofu plan=free"])
+    config.edge_service_provider(->(*args) { own.new(*args) })
+    expect(config.get_or_create_edge_service.poll).to be(true)
+    expect(context.attribute_value("plan", "paid").build.string("shop")).to eq("tofu plan=paid")
+  end
+
+  it "changes nothing if the first was only closed" do
+    config.use_polling_edge_service(30)
+    status[:is] = 403
+    context.build
+    repository = config.repository
+    config.close_edge
+    expect(repository).to be_connection_failed
+  end
+end

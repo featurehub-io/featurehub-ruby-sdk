@@ -835,6 +835,17 @@ RSpec.describe FeatureHub::Sdk::RedisSessionStore do
       end
     end
 
+    # feature-store.yaml redis_store.on_update: a remembered copy only wins if it is strictly newer
+    { "l" => true, "type" => "JSON", "strategies" => [{ "id" => "chago" }] }.each do |field, value|
+      it "is not all that is made up for: so is a full set that changed only a feature's #{field}" do
+        changed = ling.merge(field => value)
+        while_down { repository.notify("features", [changed, orm], "streaming") }
+        client.flushdb
+        repository.notify("feature", tofu, "streaming")
+        expect(stored).to contain_exactly(changed, orm, tofu)
+      end
+    end
+
     it "keeps a newer version that another process has stored since" do
       while_down { repository.notify("delete_feature", orm, "streaming") }
       seed([ling, feature("orm", 2)])

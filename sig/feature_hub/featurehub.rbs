@@ -234,6 +234,8 @@ module FeatureHub
 
       def new_connection: -> void
 
+      def connection_not_made: -> void
+
       def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
     end
 
@@ -292,7 +294,11 @@ module FeatureHub
 
       def new_connection: -> void
 
+      def connection_not_made: -> void
+
       def connection_detached: -> void
+
+      def while_connected: [T] (Integer connection) { () -> T } -> T?
 
       def while_current: (String header, ?change: Integer?, ?connection: Integer?) { () -> void } -> bool
 
@@ -394,6 +400,8 @@ module FeatureHub
       def refresh_if_stale: -> void
 
       def carry_on: (String header) -> void
+
+      def connected: -> void
 
       def self.refresh: (untyped edge, ?untyped logger) -> void
     end

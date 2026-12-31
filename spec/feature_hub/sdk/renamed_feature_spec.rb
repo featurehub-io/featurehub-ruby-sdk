@@ -101,6 +101,12 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       expect(new.feature_type).to eq("STRING")
     end
 
+    it "leaves a key empty if its feature moves by a newer copy, and an older one of another cannot have it" do
+      repo.notify("features", [feature("1", "old", 1), feature("2", "new", 2)], "streaming")
+      repo.notify("features", [feature("1", "tofu", 3), feature("2", "old", 1)], "redis-store")
+      expect([values, repo.value("tofu")]).to eq([[nil, "new 2"], "tofu 3"])
+    end
+
     it "does not swap two keys back" do
       repo.notify("features", [feature("1", "old", 2), feature("2", "new", 2)], "streaming")
       repo.notify("features", [feature("1", "new", 2), feature("2", "old", 2)], "redis-store")

@@ -113,7 +113,8 @@ module FeatureHub
       def delete_feature(feature, source)
         follow(source) do
           seen = merge_features(@known_features || [], @last_features || [])
-          seen = seen.select { |f| matching_ids(seen, feature).include?(f["id"]) }
+          ids = matching_ids(seen, feature)
+          seen = seen.select { |f| ids.include?(f["id"]) }
           seen = merge_features(seen, [feature]) if feature["id"]
           @known_features &&= without(@known_features, matching_ids(@known_features, feature))
           @unwritten = without(@unwritten, matching_ids(@unwritten, feature))

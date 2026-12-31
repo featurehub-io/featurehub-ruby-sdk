@@ -238,6 +238,8 @@ module FeatureHub
         edge.check_context(new_header) if edge.respond_to?(:check_context)
         check_user
         @one_user&.header = new_header
+        # one that was made meanwhile may have been given the last header
+        edge = connection
 
         if edge.nil?
           # it is closed, so the features held are not this context's unless it is the last one's

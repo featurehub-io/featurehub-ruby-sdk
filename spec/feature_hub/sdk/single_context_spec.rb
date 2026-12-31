@@ -35,6 +35,27 @@ RSpec.describe "the features of a server-evaluated context" do
     raise "it did not happen"
   end
 
+  # conformance: passive-read-as-a-request-ends
+  [0, 30].each do |interval|
+    it "are fetched once for each plan while flags are read without a pause, polling passively every #{interval}s" do
+      config.use_passive_polling_edge_service(interval)
+      own = config.new_context
+      reading = true
+      # a moment's rest, or they leave no time for the requests
+      readers = Array.new(8) { Thread.new { [own.string("shop"), sleep(0.0002)] while reading } }
+      %w[free paid free paid].each do |plan|
+        own.attribute_value("plan", plan).build
+        sleep(0.02)
+      end
+      reading = false
+      readers.each(&:join)
+      expect(edge.requests.map { |request| request.headers["x-featurehub"] })
+        .to eq(%w[plan=free plan=paid plan=free plan=paid])
+    ensure
+      reading = false
+    end
+  end
+
   # conformance: already-running, for an SDK used directly
   describe "with passive polling, once the interval has passed" do
     before do

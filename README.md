@@ -160,7 +160,7 @@ end
 config.edge_service_provider(->(*args) { MyEdgeService.new(*args) })
 ```
 
-If you call `force_new_edge_service`, the new one is given the header of the context that was built last through `carry_on(header)`. Keep it, and send it with the first request.
+If you call `force_new_edge_service`, the new one is given the header of the context that was built last through `carry_on(header)`. Keep it, and send it with the first request. Your code can return the same object again if it can start again after `close`. The SDK's own edge services cannot, so create a new one of those each time.
 
 ### 3. Check readiness and request feature state
 
@@ -616,7 +616,7 @@ config.add_connection_listener do |event| # :connection_failed or :environment_s
 end
 ```
 
-A listener is called once for each, or at once if it has already happened. `config.force_new_edge_service.poll` starts again with a new connection.
+A listener is called once for each, or at once if it has already happened, but not if there is a new connection by then. `config.force_new_edge_service.poll` starts again with a new connection.
 
 ## Examples
 

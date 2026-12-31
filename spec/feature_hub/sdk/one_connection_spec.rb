@@ -119,6 +119,54 @@ RSpec.describe "one connection" do
       end
     end
 
+    # conformance: replaced-connection. A listener is only told late of what is still true.
+    { "failed" => [:connection_failed, 403], "is stale" => [:environment_stale, 236] }.each do |what, (event, status)|
+      describe "because it #{what}" do
+        let(:told) { [] }
+
+        before do
+          config.use_polling_edge_service(30)
+          answers = [status, 200]
+          allow(FeatureHub::Sdk::EdgeUrl).to receive(:parse_json).and_return([{ "features" => [newer] }])
+          allow_any_instance_of(Faraday::Connection).to receive(:get) do
+            instance_double(Faraday::Response, status: answers.size > 1 ? answers.shift : answers[0], headers: {},
+                                               body: "")
+          end
+        end
+
+        it "is not said to have by listeners that follow the one that replaced it" do
+          config.add_connection_listener { |e| (told << [1, e]) && config.force_new_edge_service.poll }
+          config.add_connection_listener { |e| told << [2, e] }
+          config.init
+          expect(told).to eq([[1, event]])
+          expect([config.repository.ready?, config.connection_failed?,
+                  config.environment_stale?]).to eq([true, false, false])
+        end
+
+        it "is said to have by all of them if it has only been closed" do
+          config.add_connection_listener { |e| (told << [1, e]) && config.close_edge }
+          config.add_connection_listener { |e| told << [2, e] }
+          config.init
+          expect(told).to eq([[1, event], [2, event]])
+        end
+
+        it "is told once to each if the new one does too" do
+          config.add_connection_listener do |e|
+            told << [1, e]
+            next if told.size > 1
+
+            # its own answer is the same
+            answers = instance_double(Faraday::Response, status: status, headers: {}, body: "")
+            allow_any_instance_of(Faraday::Connection).to receive(:get).and_return(answers)
+            config.force_new_edge_service.poll
+          end
+          config.add_connection_listener { |e| told << [2, e] }
+          config.init
+          expect(told).to eq([[1, event], [1, event], [2, event]])
+        end
+      end
+    end
+
     it "changes nothing by a late answer to a poll" do
       config.use_polling_edge_service(30)
       replace_while_reading { |old| old.send(:get_updates) }
@@ -189,8 +237,10 @@ RSpec.describe "one connection" do
       all_at_once { config.new_context.user_key("orm").build }
       expect(Concurrent::TimerTask).to have_received(:new).once
       config.close
-      sleep(0.05)
-      expect { sleep(0.3) }.not_to(change(opened, :size))
+      before = opened.size
+      sleep(0.5)
+      # a poll that had begun can still make its request, but a timer would have made more
+      expect(opened.size - before).to be <= 1
     end
 
     it "is one request with an interval of 0" do
@@ -198,6 +248,59 @@ RSpec.describe "one connection" do
       slow_down(FeatureHub::Sdk::PollingEdgeService)
       all_at_once { config.new_context.user_key("orm").build }
       expect(opened.size).to eq(1)
+    end
+  end
+
+  describe "that an application's own provider is still making" do
+    let(:entered) { Queue.new }
+    let(:made) { [] }
+
+    def edge_service
+      instance_double(FeatureHub::Sdk::EdgeService, poll: nil, close: nil).tap { |service| made << service }
+    end
+
+    it "does not keep the config from being closed, and is closed itself" do
+      closer = nil
+      config.edge_service_provider(lambda do |*|
+        closer = Thread.new { config.close_edge }
+        closer.join(3)
+        edge_service
+      end)
+      maker = Thread.new { config.get_or_create_edge_service }
+      expect(maker.join(5)&.value).to be_nil
+      expect(closer.status).to be(false)
+      expect(made.first).to have_received(:close).once
+      expect(maker).not_to be_alive
+      expect(config.get_or_create_edge_service).to be_nil
+    end
+
+    it "is waited for by everyone else, and made again if the provider has changed" do
+      go = Queue.new
+      config.edge_service_provider(lambda do |*|
+        entered << true
+        go.pop
+        edge_service
+      end)
+      callers = Array.new(4) { Thread.new { config.get_or_create_edge_service } }
+      entered.pop
+      expect(callers.map { |caller| caller.join(0.02) }).to all(be_nil)
+      newer = edge_service
+      config.edge_service_provider(->(*) { newer })
+      go << true
+      expect(callers.map { |caller| caller.join(3)&.value }).to all(be(newer))
+      expect(made.size).to eq(2)
+      expect(made.last).to have_received(:close).once
+      expect(newer).not_to have_received(:close)
+      expect(entered).to be_empty
+    end
+
+    it "can be made by another caller if it fails" do
+      failing = true
+      service = edge_service
+      config.edge_service_provider(->(*) { failing ? raise("Fwend") : service })
+      expect { config.get_or_create_edge_service }.to raise_error("Fwend")
+      failing = false
+      expect(Thread.new { config.get_or_create_edge_service }.join(3)&.value).to be(service)
     end
   end
 

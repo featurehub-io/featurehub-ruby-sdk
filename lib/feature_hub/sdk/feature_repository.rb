@@ -54,6 +54,8 @@ module FeatureHub
         @logger = logger
         @connection_listeners = []
         @connection_events = []
+        # counts the connections that the events can be of, one after another
+        @round = 0
       end
 
       def apply(strategies, key, feature_id, context)
@@ -84,7 +86,7 @@ module FeatureHub
 
       # Used by ContextReceiver. Deciding whether the context is the current one and applying the update are one step.
       def notify_for(header, status, data, source, change: @change, connection: @connection) # rubocop:disable Metrics/ParameterLists
-        listeners = nil
+        telling = nil
         @update_lock.synchronize do
           return false unless current_context?(header) && change == @change && connection == @connection
 
@@ -94,20 +96,20 @@ module FeatureHub
           else
             apply_update(status, data, source)
           end
-          listeners = record_event(:connection_failed) if %w[failed failure].include?(status.to_s)
+          telling = record_event(:connection_failed) if %w[failed failure].include?(status.to_s)
         end
-        tell_all(listeners, :connection_failed)
+        telling&.call
         true
       end
 
       # Used by ContextReceiver
       def mark_environment_stale_for(header, change: @change)
-        listeners = @update_lock.synchronize do
+        telling = @update_lock.synchronize do
           return false unless current_context?(header) && change == @change
 
           record_event(:environment_stale)
         end
-        tell_all(listeners, :environment_stale)
+        telling&.call
         true
       end
 
@@ -154,14 +156,14 @@ module FeatureHub
       # Called by a connection when there will be no more updates from it, with :connection_failed or
       # :environment_stale. One that has been replaced says nothing about the new one.
       def connection_ended(connection, event)
-        listeners = @update_lock.synchronize do
+        telling = @update_lock.synchronize do
           return unless connection == @connection
 
           @ready = false if event == :connection_failed
           record_event(event)
         end
-        warn_stale if listeners && event == :environment_stale
-        tell_all(listeners, event)
+        warn_stale if telling && event == :environment_stale
+        telling&.call
       end
 
       # Calls the listener with :connection_failed or :environment_stale when either happens, once for each connection,
@@ -170,12 +172,12 @@ module FeatureHub
         listener ||= block
         raise ArgumentError, "a listener or a block is needed" unless listener.respond_to?(:call)
 
-        past = @update_lock.synchronize do
+        past, round = @update_lock.synchronize do
           @connection_listeners += [listener]
-          @connection_events
+          [@connection_events, @round]
         end
         # a failure first, if there has been both
-        past.sort.each { |event| tell(listener, event) }
+        past.sort.each { |event| tell(listener, event, round) }
         listener
       end
 
@@ -184,9 +186,16 @@ module FeatureHub
         @update_lock.synchronize do
           @connection += 1
           @change += 1
+          @last_events = [@connection_events, @round]
           @connection_events = []
+          @round += 1
           @current_context = ""
         end
+      end
+
+      # Called if the new connection could not be made, so what happened to the last one still applies
+      def connection_not_made
+        @update_lock.synchronize { @connection_events, @round = @last_events }
       end
 
       # Called when a connection is about to be closed. Nothing more is accepted from it, but what it gave is kept.
@@ -195,6 +204,11 @@ module FeatureHub
           @connection += 1
           @change += 1
         end
+      end
+
+      # Runs the block, during which there can be no other connection, if this is the current one
+      def while_connected(connection)
+        @update_lock.synchronize { yield if connection == @connection }
       end
 
       # Runs the block, during which nothing here can change, if this context and connection are the current ones.
@@ -305,18 +319,20 @@ module FeatureHub
       # Returns whether this is the first time. The listeners are not called while holding the lock, as they may wait
       # for something that needs it.
       def connection_event(event)
-        listeners = record_event(event)
-        tell_all(listeners, event)
-        !listeners.nil?
+        telling = record_event(event)
+        telling&.call
+        !telling.nil?
       end
 
-      # Returns the listeners to tell, or nil if it has happened already
+      # Returns what tells the listeners, or nil if it has happened already
       def record_event(event)
         @update_lock.synchronize do
           next if @connection_events.include?(event)
 
           @connection_events += [event]
-          @connection_listeners
+          listeners = @connection_listeners
+          round = @round
+          -> { listeners.each { |listener| tell(listener, event, round) } }
         end
       end
 
@@ -324,11 +340,10 @@ module FeatureHub
         @logger&.warn("[featurehubsdk] the environment is stale, so its features will not be updated again")
       end
 
-      def tell_all(listeners, event)
-        listeners&.each { |listener| tell(listener, event) }
-      end
+      # Not once there is a new connection, which an earlier listener can have made, as it is no longer true
+      def tell(listener, event, round)
+        return unless @update_lock.synchronize { round == @round }
 
-      def tell(listener, event)
         listener.call(event)
       rescue StandardError => e
         @logger&.error("[featurehubsdk] a connection listener failed: #{EdgeUrl.error_text(e)}")
@@ -446,9 +461,9 @@ module FeatureHub
           end
         end
 
-        keys = (kept_keys + data.map { |feature| feature["key"] }).to_set(&:to_sym)
         # a feature stays where it is if the store has it with a key from before it was renamed
-        (features - accepted).each { |feature| keys << held[feature["id"]]["key"].to_sym if held.key?(feature["id"]) }
+        rejected_keys = (features - accepted).map { |feature| (held[feature["id"]] || feature)["key"] }
+        keys = (kept_keys + accepted.map { |feature| feature["key"] } + rejected_keys).to_set(&:to_sym)
         @features.to_a.each do |key, holder|
           holder.update_feature_state(nil) if holder.exists? && !keys.include?(key)
         end

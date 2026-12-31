@@ -92,7 +92,8 @@ FeatureHub's features are written over it. If only some entries are damaged, the
 - fix: a change that could not be written to the store could be lost, or a removed feature could come back, when
 FeatureHub next sent every feature.
 - fix: if every feature that FeatureHub sent first could not be written to the store, the next refresh replaced them with
-the stored ones, and features that FeatureHub had removed stayed in the store. Each refresh now tries to write them again.
+the stored ones, and features that FeatureHub had removed stayed in the store. If they arrived before
+the store was first read, each refresh now tries to write them again. Otherwise the next update from FeatureHub does.
 - fix: a single feature that arrived before FeatureHub had sent every feature could be stored with an older version.
 - fix: a feature whose version is not a number made the whole update fail. It is now skipped, like one without a version.
 - fix: a process whose first update was a single feature could wait for `refresh_timeout` to load the stored features.
@@ -167,6 +168,7 @@ another request, and one that changes the context during a timed poll no longer 
 - fix: with passive polling, a repository of your own that read a feature while it was given features could cause requests
 until Ruby ran out of stack. One that waited for another thread to build the context stopped polling for good. That thread
 now waits for no longer than the request timeout, and the context is built once the repository has the features.
+- an Edge URL whose host name has a `%` in it is refused as not valid, as it is most likely a mistyped password.
 - fix: polling could keep the features of the previous context, or keep a response it could not read, as it sent their
 ETag again.
 - every 4xx response now stops polling or streaming for good, where only 400 and 404 stopped polling, and the next

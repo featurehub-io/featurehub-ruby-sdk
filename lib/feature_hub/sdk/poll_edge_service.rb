@@ -27,6 +27,8 @@ module FeatureHub
         @context = nil
         # counts the changes of context: after a change and a change back, the first and the last are not the same
         @change = 0
+        # how many contexts it has been given, whether or not they were used yet
+        @given = 0
         @etag = nil
         @stopped = false
         @sha_context = nil
@@ -71,10 +73,11 @@ module FeatureHub
       # that limit are still used.
       def context_change(new_header)
         started = now
+        given = @task_lock.synchronize { @given += 1 }
         # It is held while a repository is given features. An application's own can be waiting for the caller meanwhile.
         unless enter_context_lock(started)
           @logger&.warn("featurehub: the repository is still being given features, so the context is built later")
-          return Thread.new { change_later(new_header) }
+          return Thread.new { change_later(new_header, given) }
         end
 
         begin
@@ -134,13 +137,23 @@ module FeatureHub
         true
       end
 
-      # Whoever built it no longer waits
-      def change_later(header)
+      # Whoever built it no longer waits. There can have been a later one by now, or another connection, which has it.
+      def change_later(header, given)
         closed = @cancel
-        changed = use_context(header)
+        changed = @context_lock.synchronize do
+          while_connected { given == @given ? use_context(header) : nil }
+        end
+        return if changed.nil?
+
         fetch_newest(changed ? nil : @last_request, closed) if changed || !@context_loaded
       rescue StandardError => e
         @logger&.error("featurehub: unable to fetch the features of a context: #{EdgeUrl.error_kind(e)}")
+      end
+
+      def while_connected(&)
+        return yield unless @connection && @repository.respond_to?(:while_connected)
+
+        @repository.while_connected(@connection, &)
       end
 
       # Does the work in a thread, as a request cannot be given up part way. The block is given whether this was already

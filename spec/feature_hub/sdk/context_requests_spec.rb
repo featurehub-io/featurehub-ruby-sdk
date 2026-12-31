@@ -388,8 +388,10 @@ RSpec.describe "the requests of a server-evaluated context" do
     it "start again with a new connection" do
       context.country("isaan").build
       config.force_new_edge_service
-      repository.receiver_for("").notify("features", [shop("juad")])
-      expect(config.new_context.string("shop")).to eq("juad")
+      # which is given the header of the user's attributes, so features that are for none are not theirs
+      expect(repository.receiver_for("").notify("features", [shop("chago")])).to be(false)
+      repository.receiver_for("country=isaan").notify("features", [shop("juad")])
+      expect(context.string("shop")).to eq("juad")
     end
 
     it "are still for the current context if it is not said which they are for" do

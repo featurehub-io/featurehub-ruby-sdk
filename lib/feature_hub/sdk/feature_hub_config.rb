@@ -13,8 +13,13 @@ module FeatureHub
         @api_keys = api_keys
         @edge_url = edge_url
         @logger = logger
+        connected
+      end
+
+      # Called when the config starts to use this. An application's own provider can return the same object again.
+      def connected
         # which of the repository's connections this is
-        @connection = repository.connection if repository.respond_to?(:connection)
+        @connection = @repository.connection if @repository.respond_to?(:connection)
       end
 
       # abstract
@@ -155,6 +160,11 @@ module FeatureHub
         @closed = false
         # held to look at and change the connection, but not to use or close it, which can call the application
         @edge_lock = Monitor.new
+        @edge_made = @edge_lock.new_cond
+        # the thread that is making a connection, if there is one
+        @edge_maker = nil
+        # changes when the connection is taken away, so that one still being made is not used
+        @edge_wanted = 0
         @extra_headers = {}
         @read_only = false
         @read_only_store = nil
@@ -246,9 +256,17 @@ module FeatureHub
                 "read-only mode needs a RedisSessionStore or MemcacheSessionStore, created with this config"
         end
 
-        @edge_lock.synchronize do
-          @edge_service = create_edge_service if @edge_service.nil? && !@closed
-          @edge_service
+        loop do
+          wanted = @edge_lock.synchronize do
+            # whoever is making it may be waiting for this thread's work, but not for its connection
+            @edge_made.wait(0.1) while @edge_maker&.alive? && @edge_maker != Thread.current
+            return @edge_service if @edge_service || @closed || @edge_maker == Thread.current
+
+            @edge_maker = Thread.current
+            @edge_wanted
+          end
+          edge_service = make_edge_service(wanted)
+          return edge_service if edge_service
         end
       end
       # rubocop:enable Naming/AccessorMethodName
@@ -344,9 +362,28 @@ module FeatureHub
         @edge_lock.synchronize do
           edge_service = @edge_service
           @edge_service = nil
+          @edge_wanted += 1
           # what it is still receiving, or an application's own does after it is closed, is too late
           @repository.connection_detached if edge_service && @repository.respond_to?(:connection_detached)
           edge_service
+        end
+      end
+
+      # Without the lock, as an application's own provider can wait for a thread that needs it. Returns nil if it is not
+      # wanted any more, because the config was closed or is to have another.
+      def make_edge_service(wanted)
+        made = create_edge_service
+        used = @edge_lock.synchronize { @edge_service = made if wanted == @edge_wanted }
+        return used if used
+
+        @repository.connection_not_made if @repository.respond_to?(:connection_not_made)
+        @repository.connection_detached if @repository.respond_to?(:connection_detached)
+        made&.close
+        nil
+      ensure
+        @edge_lock.synchronize do
+          @edge_maker = nil
+          @edge_made.broadcast
         end
       end
 
@@ -357,8 +394,17 @@ module FeatureHub
         @repository.new_connection if @repository.respond_to?(:new_connection)
         edge_service = @edge_service_provider.call(@repository, @api_keys, @edge_url, @logger)
         # nor need its own edge service be one of these
-        edge_service.carry_on(@one_user.header) if @one_user.header && edge_service.respond_to?(:carry_on)
+        edge_service.connected if edge_service.respond_to?(:connected)
+        header = @one_user.header
+        if header && edge_service.respond_to?(:carry_on)
+          # what the first request brings is this context's, before it is built again
+          @repository.context_changed(header) if @repository.respond_to?(:context_changed)
+          edge_service.carry_on(header)
+        end
         edge_service
+      rescue StandardError
+        @repository.connection_not_made if @repository.respond_to?(:connection_not_made)
+        raise
       end
 
       def create_polling_edge_provider(repo, api_keys, edge_url, logger)
