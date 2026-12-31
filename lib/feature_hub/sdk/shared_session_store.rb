@@ -493,8 +493,11 @@ module FeatureHub
 
       # What an update is added to if the store holds nothing; nil to write nothing
       def base_when_empty
-        # another process can have stored newer versions than this one has had
-        return with_given_up(@found) if @found && @known_features
+        # another process can have stored newer versions than this one has had, or older ones
+        if @found && @known_features
+          known = ids_and_features(@known_features)
+          return with_given_up(@found.map { |feature| newest(feature, known[feature["id"]]) })
+        end
 
         @known_features || @last_features
       end

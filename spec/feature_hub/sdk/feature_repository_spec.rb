@@ -388,17 +388,22 @@ RSpec.describe FeatureHub::Sdk::FeatureHubRepository do
       end
     end
 
-    it "is not settled until the raw listeners have been told" do
+    it "is not settled until the shared stores have been told, whether or not the application's listeners have" do
       blocker = Queue.new
+      blocked = Queue.new
       listener = FeatureHub::Sdk::RawUpdateFeatureListener.new
-      listener.define_singleton_method(:process_updates) { |_, _| blocker.pop }
-      repo.register_raw_update_listener(listener)
+      listener.define_singleton_method(:process_updates) { |_, _| blocked.pop(timeout: 5) }
+      store = FeatureHub::Sdk::SharedSessionStore.allocate
+      store.define_singleton_method(:process_updates) { |_, _| blocker.pop }
+      [listener, store].each { |each| repo.register_raw_update_listener(each) }
       repo.notify("features", [ling])
       expect(repo.settled_revision).to be_nil
       blocker << true
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
       sleep(0.01) until repo.settled_revision || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       expect(repo.settled_revision).not_to be_nil
+    ensure
+      blocked << true
     end
   end
 

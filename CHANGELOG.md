@@ -191,7 +191,13 @@ arrived, and for good if the request failed. They are now not set until then, so
 context for one user only: for another user, close the config and create a new one.
 - fix: a stream closed while connecting, or waiting to retry, could stay open.
 - a connection listener can wait for another thread that makes a new connection, changes the context or reads a feature.
-Nothing in the SDK waits for a listener to finish, but for creating a Redis or Memcache store, which can wait for a second.
+Nothing in the SDK waits for a listener to finish. One of your raw update listeners no longer holds up a Redis or Memcache
+store.
+- fix: with an interval of 0, `config.init` did nothing if the first request had failed. In every polling mode it now asks
+again, and so does building a context with no attributes with a server-evaluated key.
+- fix: when two threads replaced the connection at the same moment, the updates of the one in use could be ignored.
+- what an edge service of your own reports while it is being made is ignored if it has been replaced by then. This needs
+`repository.receiver_for`, as `repository.notify` cannot tell which connection called it.
 - a logger must not wait for another thread that uses the SDK. See "Your logger" in the README.
 - an edge service provider of your own that returns `nil` raises an `ArgumentError` that says so. `init` used to raise a
 `NoMethodError`.

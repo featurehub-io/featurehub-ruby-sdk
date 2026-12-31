@@ -257,7 +257,9 @@ module FeatureHub
 
       attr_reader load_count: Integer
 
-      attr_reader connection: Integer
+      def connection: -> Integer
+
+      def while_making: [T] (Integer connection) { () -> T } -> T
 
       def initialize: (apply_features: nil | ApplyFeatures) -> void
 
@@ -298,6 +300,10 @@ module FeatureHub
 
       def connection_not_made: (?Integer? connection, ?detach: bool) -> void
 
+      def connection_made: (Integer connection) -> void
+
+      def connection_superseded: -> void
+
       def connection_detached: -> void
 
       def while_connected: [T] (Integer connection) { () -> T } -> T?
@@ -324,7 +330,7 @@ module FeatureHub
 
       def self.feature?: (untyped feature) -> bool
 
-      def mark_environment_stale_for: (String header, ?change: Integer?) -> bool
+      def mark_environment_stale_for: (String header, ?change: Integer?, ?connection: Integer?) -> bool
 
       def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
     end

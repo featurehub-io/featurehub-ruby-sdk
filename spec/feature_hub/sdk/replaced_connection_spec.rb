@@ -434,6 +434,249 @@ RSpec.describe "a connection that replaces one that has stopped for good" do
     expect(config.repository.value("shop")).to eq("tofu")
   end
 
+  # repository.connection_events.superseded, conformance: replaced-while-being-made
+  %w[features failed stale].product(%i[service receiver], [true, false]).each do |what, how, before|
+    it "is not changed by #{what} that the older one reports with a #{how} while still being made, " \
+       "#{before ? "begun before" : "begun after"} it was replaced" do
+      config.use_polling_edge_service(30)
+      context.build
+      polling = config.edge_service_provider
+      own = Class.new(FeatureHub::Sdk::EdgeService) do
+        attr_accessor :receiver
+
+        def report(what, how)
+          tofu = [{ "id" => "1", "key" => "shop", "version" => 9, "type" => "STRING", "value" => "tofu" }]
+          if how == :receiver
+            what == "stale" ? receiver.mark_environment_stale : receiver.notify(what, tofu, "own")
+          else
+            { "stale" => -> { notify_stale }, "failed" => -> { notify_failed("failed", "own") },
+              "features" => -> { notify_features("features", tofu, "own", "plan=free") } }[what].call
+          end
+        end
+      end
+      config.edge_service_provider(lambda do |repository, *args|
+        make = lambda do
+          own.new(repository, *args).tap { |service| service.receiver = repository.receiver_for("plan=free") }
+        end
+        # it is this connection's context too
+        repository.context_changed("plan=free")
+        service = make.call if before
+        Thread.new { [config.edge_service_provider(polling), config.init] }.join(3)
+        (service || make.call).tap { |older| older.report(what, how) }
+      end)
+      config.init
+      expect([flags, config.repository.ready?]).to eq([[false, false], true])
+      expect(context.string("shop")).to eq("ling plan=free")
+      expect(config.get_or_create_edge_service).to be_a(FeatureHub::Sdk::PollingEdgeService)
+    end
+  end
+
+  it "is used, with what it reports, if it is the same object as the older one, which finished being made later" do
+    config.use_polling_edge_service(30)
+    context.build
+    own = Class.new(FeatureHub::Sdk::EdgeService) do
+      def report(features) = notify_features("features", features, "own", "plan=free")
+      def fail = notify_failed("failed", "own")
+    end
+    service = nil
+    calls = 0
+    config.edge_service_provider(lambda do |*args|
+      service ||= own.new(*args)
+      Thread.new { config.force_new_edge_service }.join(3) if (calls += 1) == 1
+      service
+    end)
+    config.init
+    expect(calls).to eq(2)
+    service.report([{ "id" => "1", "key" => "shop", "version" => 9, "type" => "STRING", "value" => "char-siu" }])
+    expect([context.string("shop"), config.repository.ready?]).to eq(["char-siu", true])
+    service.fail
+    expect(flags).to eq([true, false])
+  end
+
+  it "leaves what happened to the last one if neither it, nor the one that replaces it as it is made, can be made" do
+    config.use_polling_edge_service(30)
+    context.build
+    fails = ->(*) { raise ArgumentError, "Fwend" }
+    slow = lambda do |*args|
+      Thread.new do
+        config.edge_service_provider(fails)
+        config.init
+      rescue ArgumentError
+        told << :not_made
+      end.join(3)
+      FeatureHub::Sdk::EdgeService.new(*args)
+    end
+    config.add_connection_listener do |event|
+      told << [0, event]
+      config.edge_service_provider(slow)
+      config.init
+    rescue ArgumentError
+      told << :nor_this
+    end
+    config.add_connection_listener { |event| told << [1, event] }
+    status[:is] = 403
+    config.force_new_edge_service.poll
+    expect(flags).to eq([true, false])
+    expect(told).to contain_exactly([0, :connection_failed], :not_made, :nor_this, [1, :connection_failed])
+
+    # and what happened to it is forgotten once there is one
+    status[:is] = 200
+    config.use_polling_edge_service(30)
+    config.init
+    config.edge_service_provider(fails)
+    expect { config.init }.to raise_error(ArgumentError)
+    expect(flags).to eq([false, false])
+  end
+
+  it "has failed, if that is what it said as it was made, though the one that replaced it then cannot be made" do
+    config.use_polling_edge_service(30)
+    context.build
+    config.add_connection_listener do |event|
+      told << [0, event]
+      config.edge_service_provider(->(*) { raise ArgumentError, "Fwend" })
+    end
+    config.add_connection_listener { |event| told << [1, event] }
+    config.edge_service_provider(lambda do |repository, *args|
+      repository.notify("failed", nil)
+      FeatureHub::Sdk::EdgeService.new(repository, *args)
+    end)
+    expect { config.init }.to raise_error(ArgumentError)
+    expect([flags, config.repository.ready?]).to eq([[true, false], false])
+    expect(told).to eq([[0, :connection_failed], [1, :connection_failed]])
+  end
+
+  { "only the first listener is told, if that one replaces it and the new one is made" => [false, [0]],
+    "all are told if the first only closes it" => [true, [0, 1]] }.each do |what, (closes, expected)|
+    it "failed while it was being made: #{what}" do
+      config.use_polling_edge_service(30)
+      context.build
+      polling = config.edge_service_provider
+      config.add_connection_listener do |event|
+        told << [0, event]
+        closes ? config.close_edge : config.edge_service_provider(polling)
+      end
+      config.add_connection_listener { |event| told << [1, event] }
+      config.edge_service_provider(lambda do |repository, *args|
+        repository.notify("failed", nil)
+        FeatureHub::Sdk::EdgeService.new(repository, *args)
+      end)
+      config.init
+      expect(told).to eq(expected.map { |i| [i, :connection_failed] })
+      expect(flags).to eq([closes, false])
+    end
+  end
+
+  it "is not forgotten to have failed if it was replaced as it was made, but raised an error" do
+    config.use_polling_edge_service(30)
+    context.build
+    polling = config.edge_service_provider
+    status[:is] = 403
+    config.force_new_edge_service.poll
+    config.edge_service_provider(lambda do |*|
+      Thread.new { config.edge_service_provider(polling) }.join(3)
+      raise ArgumentError, "Fwend"
+    end)
+    expect { config.init }.to raise_error(ArgumentError)
+    expect(flags).to eq([true, false])
+    status[:is] = 200
+    config.init
+    expect([flags, config.repository.ready?]).to eq([[false, false], true])
+  end
+
+  { "as it begins" => ->(config) { [config, :begin_connection] },
+    "once it has begun" => ->(config) { [config.repository, :new_connection] } }.each do |moment, where|
+    it "is used though another thread was making one before it, held up #{moment}, and goes on after it" do
+      config.use_polling_edge_service(30)
+      context.build
+      replacing = nil
+      object, method = where.call(config)
+      allow(object).to receive(method).and_wrap_original do |original, *args|
+        unless replacing
+          replacing = Thread.new { config.force_new_edge_service }
+          replacing.join(0.5)
+        end
+        original.call(*args)
+      end
+      config.force_new_edge_service
+      replacing.join(3)
+      value[:is] = "orm"
+      config.get_or_create_edge_service.send(:get_updates)
+      expect(context.string("shop")).to eq("orm plan=free")
+      expect(context.attribute_value("plan", "paid").build.string("shop")).to eq("orm plan=paid")
+    end
+  end
+
+  # polling_transport.context_changed.same_context
+  %i[use_polling_edge_service use_passive_polling_edge_service].product([0, 30]).each do |mode, interval|
+    describe "with #{mode} and an interval of #{interval}" do
+      before { config.public_send(mode, interval) }
+
+      it "asks once more for the same context if its first request failed, though the last one had answered" do
+        context.build
+        [403, 503].each { |code| [status[:is] = code, config.force_new_edge_service.poll] }
+        status[:is] = 200
+        before = sent.size
+        2.times { context.build }
+        expect([sent.drop(before), config.repository.ready?]).to eq([["plan=free"], true])
+      end
+
+      asks = { "init" => ["omuco/isaan/ling*orm", ->(config, _) { config.init }],
+               "building an empty context" => ["omuco/isaan/ling", ->(_, context) { context.build }] }
+      asks.each do |name, (key, ask)|
+        it "asks again by #{name} if the first request failed, once however many ask, and not once it is answered" do
+          config = FeatureHub::Sdk::FeatureHubConfig.new(edge.url, [key])
+          config.public_send(mode, interval)
+          context = config.new_context
+          status[:is] = 503
+          ask.call(config, context)
+          expect([sent.size, config.repository.ready?]).to eq([1, false])
+          ask.call(config, context)
+          expect(sent.size).to eq(2)
+          status[:is] = 200
+          Array.new(3) { Thread.new { ask.call(config, context) } }.each { |thread| thread.join(3) }
+          expect([sent.size, config.repository.ready?]).to eq([3, true])
+          ask.call(config, context)
+          expect(sent.size).to eq(3)
+        ensure
+          config&.close
+        end
+      end
+
+      it "does not ask again each time a client-evaluated context is built, as that can be often" do
+        config = FeatureHub::Sdk::FeatureHubConfig.new(edge.url, ["omuco/isaan/ling*orm"])
+        config.public_send(mode, interval)
+        status[:is] = 503
+        config.init
+        %w[ling orm].each { |user| config.new_context.user_key(user).build }
+        expect(sent.size).to eq(1)
+      ensure
+        config&.close
+      end
+
+      it "does not wait for itself if the application's own repository calls init as it is given features" do
+        took = nil
+        allow(config.repository).to receive(:notify_for).and_wrap_original do |original, *args, **named|
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          config.init
+          took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+          original.call(*args, **named)
+        end
+        asking = Thread.new { config.init }
+        expect(asking.join(2)).to be(asking)
+        expect(took).to be < 1
+        expect([sent.size, config.repository.ready?]).to eq([1, true])
+      ensure
+        asking.kill
+      end
+
+      it "does not ask again by init once it has been rejected" do
+        status[:is] = 403
+        2.times { config.init }
+        expect(sent.size).to eq(1)
+      end
+    end
+  end
+
   # polling_transport.context_changed.same_context, for an application's own
   { "it has answered" => [["plan=free"], false], "it has failed" => [["plan=free"], true],
     "it has not answered" => [%w[plan=free plan=free], nil] }.each do |state, (expected, fails)|

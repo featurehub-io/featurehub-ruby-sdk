@@ -56,6 +56,19 @@ module FeatureHub
         poll_with_interval
       end
 
+      # Whatever the interval. Those who ask while a request is being made share it.
+      def ask_again
+        # an application's own repository, which is being given features, is asking
+        return if @request_lock.mon_owned? || @context_lock.mon_owned?
+
+        started = now
+        last_request = @last_request
+        poll
+        return if @context_loaded || @stopped || @cancel || !@last_request.equal?(last_request)
+
+        wait_while(started) { |closed| fetch_newest(last_request, closed) }
+      end
+
       def update_interval(interval)
         @interval = interval
         if interval.zero?

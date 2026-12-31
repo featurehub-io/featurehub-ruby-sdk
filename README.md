@@ -147,6 +147,8 @@ config.extra_headers = { "X-Gateway-Key" => ENV.fetch("GATEWAY_KEY") }
 
 To get features some other way, give the config something that creates a subclass of `FeatureHub::Sdk::EdgeService`. It overrides `poll` and `close`, and gives what it receives to `repository.notify`.
 
+`repository.notify` cannot tell which connection called it. If yours has been replaced, whatever it still gives to `notify` is taken to be the new one's, so stop calling it once `close` has been called. If one can be replaced while it is still being made, by another thread that calls `force_new_edge_service`, say, use a receiver there too, as below, with `""` as the header for a client-evaluated key. A receiver ignores everything once its connection has been replaced.
+
 With a server-evaluated key it also overrides `context_change(header)`, which is called when a context is built. **Use `repository.receiver_for(header)` there, not `repository.notify`**, with a new receiver for each request or connection. A receiver ignores everything once the user's attributes have changed, so features that arrive late are never taken for those of the new ones:
 
 ```ruby
@@ -522,7 +524,7 @@ end
 config.register_raw_update_listener(MyAuditListener.new)
 ```
 
-Callbacks are dispatched asynchronously via `Concurrent::Future`. The `source` parameter will be `"streaming"`, `"polling"`, `"local-yaml"`, `"redis-store"`, `"memcache-store"`, or `"unknown"`.
+Callbacks are dispatched asynchronously via `Concurrent::Future`, one at a time. One that takes long holds up your other listeners, but not a `RedisSessionStore` or `MemcacheSessionStore`. The `source` parameter will be `"streaming"`, `"polling"`, `"local-yaml"`, `"redis-store"`, `"memcache-store"`, or `"unknown"`.
 
 All listeners are closed automatically when `config.close` or `repository.close` is called.
 

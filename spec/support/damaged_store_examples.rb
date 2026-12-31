@@ -620,8 +620,8 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
     expect([held, repository.ready?]).to eq([%w[ling orm], true])
   end
 
-  # featurehub-protocol.yaml repository.connection_events.no_locks
-  it "is created without waiting for another listener, and loads what is stored once that has ended" do
+  # featurehub-protocol.yaml repository.connection_events.no_locks: it is the SDK's own, so nothing holds it up
+  it "is loaded, and written to, while a listener of the application's is blocked" do
     allow(Concurrent::Future).to receive(:execute).and_call_original
     entered = Queue.new
     leave = Queue.new
@@ -633,10 +633,49 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
     entered.pop(timeout: 3)
     options.merge!(backoff_timeout: 300, retry_update_count: 10)
     creating = Thread.new { store }
-    expect(creating.join(1.5)).to be(creating)
+    expect([creating.join(1), held]).to eq([creating, %w[ling orm tofu]])
+    repository.notify("features", [ling, feature("orm", 2)], "polling")
+    50.times { stored_versions == { "ling" => 1, "orm" => 2 } ? break : sleep(0.02) }
+    expect(stored_versions).to eq("ling" => 1, "orm" => 2)
+  ensure
     leave << true
-    100.times { held.size == 3 ? break : sleep(0.02) }
-    expect(held).to eq(%w[ling orm tofu])
+  end
+
+  it "is not given back an older version that a write found there before it failed" do
+    store
+    repository.notify("features", [feature("ling", 3), orm], "polling")
+    seed([feature("ling", 2), orm])
+    repair = break_writes
+    repository.notify("feature", tofu, "polling")
+    repair.call
+    empty.call
+    repository.notify("feature", feature("orm", 2), "polling")
+    expect(stored).to contain_exactly(feature("ling", 3), feature("orm", 2), tofu)
+  end
+
+  # feature-store.yaml redis_store.attach.on_error.never_filled and first_write_given_up
+  it "is given a lock that could not be written by the next refresh, though its version is the same" do
+    store
+    repair = break_writes
+    repository.notify("features", [ling, orm], "polling")
+    locked = ling.merge("l" => true)
+    repository.notify("feature", locked, "polling")
+    repair.call
+    store.send(:refresh)
+    expect(stored).to contain_exactly(locked, orm)
+  end
+
+  # featurehub-protocol.yaml repository.connection_events.no_locks
+  it "is created within a second or so though another store is still being given features, and is loaded after that" do
+    busy = true
+    allow(repository).to(receive(:settled_revision).and_wrap_original { |original| original.call unless busy })
+    seed([ling, orm])
+    options.merge!(backoff_timeout: 300, retry_update_count: 10)
+    creating = Thread.new { store }
+    expect([creating.join(1.5), held]).to eq([creating, []])
+    busy = false
+    100.times { held.size == 2 ? break : sleep(0.02) }
+    expect(held).to eq(%w[ling orm])
   end
 
   # featurehub-protocol.yaml transport.replaced_connection.stores

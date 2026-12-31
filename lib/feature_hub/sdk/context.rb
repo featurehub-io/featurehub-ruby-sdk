@@ -245,7 +245,7 @@ module FeatureHub
           # it is closed, so the features held are not this context's unless it is the last one's
           @old_header = new_header
         elsif @old_header.nil? && new_header.empty? && !another_context?(edge)
-          edge.poll
+          edge.respond_to?(:ask_again) ? edge.ask_again : edge.poll
         else
           change_context(edge, new_header)
         end

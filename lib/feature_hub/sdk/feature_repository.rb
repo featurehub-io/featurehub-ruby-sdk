@@ -13,8 +13,6 @@ module FeatureHub
 
       # load_count changes whenever the features held are replaced by those of another context
       attr_reader :features, :load_count
-      # changes with each new connection
-      attr_reader :connection
 
       # Edge always sends a version and a type, and a feature is of no use without them
       def self.feature?(feature)
@@ -65,6 +63,8 @@ module FeatureHub
         @was_ready = false
         # the threads that are calling a connection listener
         @telling = []
+        # the connection that each thread is making
+        @making = {}
         @untold = []
       end
 
@@ -113,9 +113,9 @@ module FeatureHub
       end
 
       # Used by ContextReceiver
-      def mark_environment_stale_for(header, change: @change)
+      def mark_environment_stale_for(header, change: @change, connection: @connection)
         telling = @update_lock.synchronize do
-          return false unless current_context?(header) && change == @change
+          return false unless current_context?(header) && change == @change && connection == @connection
 
           record_event(:environment_stale)
         end
@@ -210,13 +210,33 @@ module FeatureHub
         @update_lock.synchronize do
           @connection += 1
           @change += 1
-          @last_events = [@connection_events, @round]
-          @was_ready = @ready
-          @untold = []
+          # if the last one is still being made, and nothing has happened to it, what matters is the one before it
+          unless @last_events && @connection_events.empty?
+            @last_events = [@connection_events, @round]
+            @was_ready = @ready
+            @untold = []
+          end
           @connection_events = []
           @round = @rounds += 1
           @current_context = ""
           @connection
+        end
+      end
+
+      # Called when a connection is to be replaced while it is still being made, if it is. Nothing more is accepted from
+      # it, and listeners who have not been told what happened to it are told only if the next one cannot be made.
+      def connection_superseded
+        @update_lock.synchronize { new_connection if @last_events }
+      end
+
+      # Called once the new connection is in use, so what happened to the last one is forgotten. If there is another by
+      # now, nothing changes.
+      def connection_made(connection)
+        @update_lock.synchronize do
+          next unless connection == @connection
+
+          @last_events = nil
+          @untold = []
         end
       end
 
@@ -252,6 +272,20 @@ module FeatureHub
         @telling.include?(thread)
       end
 
+      # Which connection there is, which changes with each new one, or, to a thread that is making one, that one
+      def connection
+        @update_lock.synchronize { @making.fetch(Thread.current, @connection) }
+      end
+
+      # Runs the block, which makes the connection. What this thread creates in it is that connection's, even if another
+      # thread has made a newer one by then.
+      def while_making(connection)
+        @update_lock.synchronize { @making[Thread.current] = connection }
+        yield
+      ensure
+        @update_lock.synchronize { @making.delete(Thread.current) }
+      end
+
       # Runs the block, during which there can be no other connection, if this is the current one
       def while_connected(connection)
         @update_lock.synchronize { yield if connection == @connection }
@@ -284,7 +318,7 @@ module FeatureHub
         [nil, header].include?(@loaded_for)
       end
 
-      # Identifies what the repository holds, once its raw update listeners have been given all of it; until then, nil
+      # Identifies what the repository holds, once the shared stores have been given all of it; until then, nil
       def settled_revision
         @update_lock.synchronize { @revision if deliveries.zero? }
       end
@@ -583,16 +617,20 @@ module FeatureHub
       end
 
       def notify_raw_listeners_async(&block)
-        return if @raw_listeners.empty?
-
-        listeners = @raw_listeners.dup
-        executor = raw_listener_executor
-        @deliveries += 1
-        Concurrent::Future.execute(executor: executor) do
-          listeners.each { |listener| deliver(listener, &block) }
-        ensure
-          @update_lock.synchronize { @deliveries -= 1 }
+        # a listener of the application's can take for ever, which is not to hold up the stores
+        stores, others = @raw_listeners.partition { |listener| listener.is_a?(SharedSessionStore) }
+        store_executor, executor = raw_listener_executors
+        unless stores.empty?
+          @deliveries += 1
+          Concurrent::Future.execute(executor: store_executor) do
+            stores.each { |store| deliver(store, &block) }
+          ensure
+            @update_lock.synchronize { @deliveries -= 1 }
+          end
         end
+        return if others.empty?
+
+        Concurrent::Future.execute(executor: executor) { others.each { |listener| deliver(listener, &block) } }
       end
 
       # One that fails does not keep the update from the others
@@ -602,22 +640,24 @@ module FeatureHub
         @logger&.error("[featurehubsdk] a raw update listener failed: #{EdgeUrl.error_text(e)}")
       end
 
-      # How many updates the raw listeners have still to be given
+      # How many updates the shared stores have still to be given
       def deliveries
-        raw_listener_executor
+        raw_listener_executors
         @deliveries
       end
 
       # Delivers updates one at a time, in the order they arrived: a listener given a deletion before the full set
       # that preceded it would bring the feature back. Replaced after a fork, as the parent's may have been part way
-      # through an update that the child will never finish.
-      def raw_listener_executor
+      # through an update that the child will never finish. The first is for the shared stores.
+      def raw_listener_executors
         if @raw_listener_pid != Process.pid
           @raw_listener_pid = Process.pid
-          @raw_listener_executor = Concurrent::SerializedExecutionDelegator.new(Concurrent.global_io_executor)
+          @raw_listener_executors = Array.new(2) do
+            Concurrent::SerializedExecutionDelegator.new(Concurrent.global_io_executor)
+          end
           @deliveries = 0
         end
-        @raw_listener_executor
+        @raw_listener_executors
       end
 
       # A single update. A feature is its id, so if that is held with another key, it has been renamed.
