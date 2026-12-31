@@ -160,7 +160,7 @@ end
 config.edge_service_provider(->(*args) { MyEdgeService.new(*args) })
 ```
 
-If you call `force_new_edge_service`, the new one is given the header of the context that was built last through `carry_on(header)`. Keep it, and send it with the first request. Your code can return the same object again if it can start again after `close`. The SDK's own edge services cannot, so create a new one of those each time.
+If you call `force_new_edge_service`, the new one is given the header of the context that was built last through `carry_on(header)`. Keep it, and send it with the first request. Your code can return the same object again if it can start again after `close`, but only if `close` waits for anything it is still receiving: whatever arrives later is taken to be the new connection's. If it cannot wait, return a new object each time. The SDK's own edge services cannot, so create a new one of those each time.
 
 ### 3. Check readiness and request feature state
 

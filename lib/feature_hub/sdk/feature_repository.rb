@@ -31,6 +31,8 @@ module FeatureHub
         @update_lock = Monitor.new
         @revision = 0
         @feature_hub_set = false
+        # what FeatureHub has sent alone while it has not sent a full set, by id
+        @sent_alone = {}
         # whether they come from a shared store alone, in read-only mode
         @store_is_source = false
         @deliveries = 0
@@ -54,8 +56,11 @@ module FeatureHub
         @logger = logger
         @connection_listeners = []
         @connection_events = []
-        # counts the connections that the events can be of, one after another
-        @round = 0
+        # which connection the events are of, and how many there have been, whether or not they could be made
+        @round = @rounds = 0
+        # what to go back to if the new connection cannot be made, and what listeners were not told as it was being made
+        @last_events = nil
+        @untold = []
       end
 
       def apply(strategies, key, feature_id, context)
@@ -174,6 +179,10 @@ module FeatureHub
 
         past, round = @update_lock.synchronize do
           @connection_listeners += [listener]
+          if @last_events
+            events, last_round = @last_events
+            @untold += events.sort.map { |event| [listener, event, last_round] }
+          end
           [@connection_events, @round]
         end
         # a failure first, if there has been both
@@ -187,15 +196,24 @@ module FeatureHub
           @connection += 1
           @change += 1
           @last_events = [@connection_events, @round]
+          @untold = []
           @connection_events = []
-          @round += 1
+          @round = @rounds += 1
           @current_context = ""
         end
       end
 
       # Called if the new connection could not be made, so what happened to the last one still applies
       def connection_not_made
-        @update_lock.synchronize { @connection_events, @round = @last_events }
+        untold = @update_lock.synchronize do
+          # it was given up before it was begun
+          next [] unless @last_events
+
+          @connection_events, @round = @last_events
+          @last_events = nil
+          @untold.tap { @untold = [] }
+        end
+        untold.each { |listener, event, round| tell(listener, event, round) }
       end
 
       # Called when a connection is about to be closed. Nothing more is accepted from it, but what it gave is kept.
@@ -246,6 +264,11 @@ module FeatureHub
       # The features held, if FeatureHub has sent a full set of them; otherwise nil
       def feature_hub_features
         @update_lock.synchronize { extract_feature_state if @feature_hub_set }
+      end
+
+      # The single features that FeatureHub has sent, by id, if it has not sent a full set
+      def features_sent_alone
+        @update_lock.synchronize { @feature_hub_set ? {} : @sent_alone.dup }
       end
 
       # Gives the repository a full set that was read while it had this revision. Returns false, having changed nothing,
@@ -340,9 +363,14 @@ module FeatureHub
         @logger&.warn("[featurehubsdk] the environment is stale, so its features will not be updated again")
       end
 
-      # Not once there is a new connection, which an earlier listener can have made, as it is no longer true
+      # Not once there is a new connection, which an earlier listener can have made, as it is no longer true. If that
+      # one is still being made, it is told only if it cannot be.
       def tell(listener, event, round)
-        return unless @update_lock.synchronize { round == @round }
+        current = @update_lock.synchronize do
+          @untold += [[listener, event, round]] if @last_events&.last == round
+          round == @round
+        end
+        return unless current
 
         listener.call(event)
       rescue StandardError => e
@@ -385,6 +413,7 @@ module FeatureHub
           # it cannot be mixed with features from before a change of context
           unless @awaiting
             update_feature(data) unless STORE_SOURCES.include?(source) && out_of_date?(data, held_by_id)
+            @sent_alone[data["id"]] = data unless @feature_hub_set || STORE_SOURCES.include?(source)
             @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
             @ready = true
           end
@@ -417,6 +446,7 @@ module FeatureHub
         # a late delete of the old feature must not remove one that was made again with its key
         return if feat.nil? || made_again?(feat.feature_state, data)
 
+        @sent_alone.delete(feat.id)
         feat.update_feature_state(nil)
       end
 

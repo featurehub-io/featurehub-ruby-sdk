@@ -286,6 +286,8 @@ module FeatureHub
 
       def feature_hub_features: -> Array[FeatureState]?
 
+      def features_sent_alone: -> Hash[untyped, FeatureState]
+
       def connection_failed?: -> bool
 
       def environment_stale?: -> bool

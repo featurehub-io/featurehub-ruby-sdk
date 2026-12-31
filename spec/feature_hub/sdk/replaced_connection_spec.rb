@@ -129,6 +129,171 @@ RSpec.describe "a connection that replaces one that has stopped for good" do
     expect([flags, config.repository.ready?]).to eq([[false, false], true])
   end
 
+  describe "when a listener starts to make it in another thread" do
+    let(:making) { Queue.new }
+    let(:result) { Queue.new }
+
+    before do
+      config.use_polling_edge_service(30)
+      context.build
+      status[:is] = 403
+      thread = nil
+      config.add_connection_listener do |event|
+        told << [0, event]
+        next if thread
+
+        config.edge_service_provider(lambda { |*|
+          making << true
+          result.pop.call
+        })
+        thread = Thread.new { suppress { config.init } }
+        making.pop
+      end
+      config.add_connection_listener { |event| told << [1, event] }
+      config.force_new_edge_service.poll
+      # one that is added meanwhile
+      config.add_connection_listener { |event| told << [2, event] }
+      @told_before = told.dup
+      @thread = thread
+    end
+
+    def suppress
+      yield
+    rescue ArgumentError
+      nil
+    end
+
+    it "tells the others after all if it cannot be made" do
+      result << -> { raise ArgumentError, "Fwend" }
+      @thread.join
+      expect(@told_before).to eq([[0, :connection_failed]])
+      expect(told).to contain_exactly(*[0, 1, 2].map { |i| [i, :connection_failed] })
+      expect(config).to be_connection_failed
+    end
+
+    it "does not tell them if it is made" do
+      edge_service = FeatureHub::Sdk::EdgeService.new(config.repository, config.api_keys, edge.url)
+      result << -> { edge_service }
+      @thread.join
+      expect(told).to eq([[0, :connection_failed]])
+      expect(config).not_to be_connection_failed
+    end
+  end
+
+  it "is not taken for one that failed and could not be made" do
+    repository = FeatureHub::Sdk::FeatureHubRepository.new
+    repository.add_connection_listener do |event|
+      told << [0, event]
+      repository.connection_not_made
+      repository.new_connection
+    end
+    repository.add_connection_listener { |event| told << [1, event] }
+    repository.new_connection
+    repository.notify("failed", nil)
+    expect(told).to eq([[0, :connection_failed]])
+  end
+
+  it "has failed if it says so while it is being made" do
+    config.use_polling_edge_service(30)
+    context.build
+    config.edge_service_provider(lambda do |repository, *args|
+      repository.notify("failed", nil)
+      FeatureHub::Sdk::EdgeService.new(repository, *args)
+    end)
+    config.init
+    expect([flags, config.repository.ready?]).to eq([[true, false], false])
+  end
+
+  it "is replaced again by a listener that is told it failed while it was being made" do
+    config.use_polling_edge_service(30)
+    context.build
+    polling = config.edge_service_provider
+    config.add_connection_listener { config.edge_service_provider(polling) }
+    config.edge_service_provider(lambda do |repository, *args|
+      repository.notify("failed", nil)
+      FeatureHub::Sdk::EdgeService.new(repository, *args)
+    end)
+    value[:is] = "orm"
+    config.init
+    expect(config.get_or_create_edge_service).to be_a(FeatureHub::Sdk::PollingEdgeService)
+    expect([flags, context.string("shop")]).to eq([[false, false], "orm plan=free"])
+    expect(context.attribute_value("plan", "paid").build.string("shop")).to eq("orm plan=paid")
+  end
+
+  %i[use_polling_edge_service use_passive_polling_edge_service].each do |mode|
+    [true, false].each do |had_features|
+      it "has the plan's features if it changed and changed back meanwhile, with #{mode} and " \
+         "#{had_features ? "some" : "no"} features before" do
+        config.public_send(mode, 30)
+        context.build if had_features
+        status[:is] = 403
+        had_features ? config.force_new_edge_service.poll : context.build
+        %w[paid free].each { |plan| context.attribute_value("plan", plan).build }
+        status[:is] = 200
+        value[:is] = "orm"
+        version[:is] = 2
+        config.force_new_edge_service.poll
+        expect([flags, config.repository.ready?]).to eq([[false, false], true])
+        expect([context.string("shop"), sent.last]).to eq(["orm plan=free", "plan=free"])
+      end
+    end
+  end
+
+  it "is told the plan again if the first attempt to make it failed" do
+    config.use_polling_edge_service(30)
+    context.build
+    own = Class.new(FeatureHub::Sdk::EdgeService) { define_method(:carry_on) { |header| @api_keys << header } }
+    keys = []
+    attempts = 0
+    config.edge_service_provider(lambda do |repository, _, *rest|
+      raise ArgumentError, "Fwend" if (attempts += 1) == 1
+
+      own.new(repository, keys, *rest)
+    end)
+    expect { config.init }.to raise_error(ArgumentError)
+    config.init
+    expect(keys).to eq(["plan=free"])
+  end
+
+  describe "with a provider that has none to give" do
+    let(:asked) { [] }
+
+    before do
+      config.edge_service_provider(lambda { |*|
+        asked << true
+        raise "it was asked again" if asked.size > 1
+
+        nil
+      })
+    end
+
+    it "asks it once, and does without" do
+      expect(config.init).to be(config)
+      expect(asked.size).to eq(1)
+    end
+
+    it "asks it once for a new context too" do
+      expect(config.new_context).to be_a(FeatureHub::Sdk::ServerEvalFeatureContext)
+      expect(asked.size).to eq(1)
+    end
+
+    it "says what happened to the last one still" do
+      config.repository.notify("failed", nil)
+      config.init
+      expect(config).to be_connection_failed
+    end
+  end
+
+  it "can be closed while it is being made, in read-only mode" do
+    config = FeatureHub::Sdk::FeatureHubConfig.read_only("omuco/isaan/ling*orm")
+    config.add_read_only_store(Object.new)
+    allow(config).to receive(:create_null_provider).and_wrap_original do |original, *args|
+      original.call(*args).tap { config.close_edge }
+    end
+    config.init
+    expect([config.connection_failed?, config.environment_stale?]).to eq([false, false])
+  end
+
   # An application's own provider can return the same object each time
   describe "with the application's own edge service, the same one each time" do
     let(:own) do

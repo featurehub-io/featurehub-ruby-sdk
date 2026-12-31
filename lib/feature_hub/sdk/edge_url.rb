@@ -55,7 +55,7 @@ module FeatureHub
 
       # Whether the server's name has a % in it, but for an IPv6 address
       def escaped_host?(base)
-        base[%r{\A(?:[^:/]*://)?([^/]*)}, 1].sub(/\A.*@/m, "").match?(/\A[^\[].*%|\A%/m)
+        base[%r{\A(?:[^:/]*:(?=/))?/*([^/]*)}, 1].sub(/\A.*@/m, "").match?(/\A[^\[].*%|\A%/m)
       end
 
       # The message of an error in the application's own code, such as a listener, without what must not be logged: of a

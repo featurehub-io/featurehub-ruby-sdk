@@ -345,6 +345,36 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
       end
     end
 
+    # conformance: store-first-write-keeps-others
+    it "keeps what another process then adds to a store that was empty" do
+      repair = break_writes
+      repository.notify("features", [ling, orm], "polling")
+      store
+      repair.call
+      seed([ling, orm, tofu])
+      refresh
+      expect(stored).to contain_exactly(ling, orm, tofu)
+      expect(held).to eq(%w[ling orm tofu])
+    end
+
+    it "keeps what another process adds to one that was empty between two attempts" do
+      repository.notify("features", [ling, orm], "polling")
+      attempts = 0
+      allow_any_instance_of(described_class).to receive(:exchange).and_wrap_original do |original, &block|
+        attempts += 1
+        next original.call(&block) if attempts > 1
+
+        original.call { |*found| block.call(*found) && raise("kohn kaen is offline") }
+      ensure
+        seed([tofu]) if attempts == 1
+      end
+      store
+      refresh
+      expect(attempts).to be > 1
+      expect(stored).to contain_exactly(ling, orm, tofu)
+      expect(held).to eq(%w[ling orm tofu])
+    end
+
     it "loads what is stored if only a single feature has arrived" do
       seed([ling, orm])
       break_writes
@@ -355,6 +385,171 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
       refresh
       expect([held, repository.feature("ling_key").version]).to eq([%w[ling orm], 5])
     end
+  end
+
+  # redis_store.attach.on_error.never_filled, conformance: store-never-filled
+  describe "that was empty, and whose first full set is given up" do
+    let(:newer) { feature("ling", 2, "always wonder") }
+
+    before { store }
+
+    def refresh
+      store.send(:refresh)
+    end
+
+    it "is given it by a refresh, as it is by then, but not again if it is emptied after that" do
+      repair = break_writes
+      repository.notify("features", [ling, orm, tofu], "polling")
+      refresh
+      repository.notify("feature", newer, "polling")
+      repository.notify("delete_feature", tofu, "polling")
+      refresh
+      expect(stored).to be_nil
+      repair.call
+      refresh
+      expect(stored).to contain_exactly(newer, orm)
+      expect(repository.extract_feature_state).to contain_exactly(newer, orm)
+      empty.call
+      refresh
+      expect(stored).to be_nil
+    end
+
+    it "is not written by a refresh once another process has filled it, whose features are used" do
+      repair = break_writes
+      repository.notify("features", [ling, orm], "polling")
+      repair.call
+      seed([newer, tofu])
+      2.times { refresh }
+      expect(stored).to eq([newer, tofu])
+      expect(repository.extract_feature_state).to contain_exactly(newer, orm, tofu)
+      empty.call
+      refresh
+      expect(stored).to be_nil
+    end
+
+    it "keeps what another process stores just before the refresh writes" do
+      repair = break_writes
+      repository.notify("features", [ling, orm], "polling")
+      repair.call
+      allow(store).to receive(:exchange).and_wrap_original do |original, &block|
+        seed([newer, tofu]) if stored.nil?
+        original.call(&block)
+      end
+      refresh
+      expect(stored).to contain_exactly(newer, orm, tofu)
+      refresh
+      expect(held).to eq(%w[ling orm tofu])
+    end
+
+    it "is not written by a refresh once a write that failed has found another process's features there" do
+      allow(store).to receive(:exchange).and_wrap_original do |original, &block|
+        seed([tofu])
+        original.call do |*found|
+          block.call(*found)
+          raise "kohn kaen is offline"
+        end
+      end
+      repository.notify("features", [ling, orm], "polling")
+      allow(store).to receive(:exchange).and_call_original
+      empty.call
+      refresh
+      expect(stored).to be_nil
+    end
+
+    it "is not written by a refresh that cannot read it" do
+      repair = break_writes
+      repository.notify("features", [ling, orm], "polling")
+      repair.call
+      repair = break_reads
+      allow(store).to receive(:exchange).and_call_original
+      refresh
+      expect(store).not_to have_received(:exchange)
+      repair.call
+      refresh
+      expect(stored).to contain_exactly(ling, orm)
+    end
+
+    it "is given nothing if there has been only a single feature" do
+      repair = break_writes
+      repository.notify("feature", ling, "polling")
+      repair.call
+      refresh
+      expect(stored).to be_nil
+    end
+
+    it "is given nothing if that arrived while it was out of reach, either" do
+      repair = break_reads
+      repository.notify("feature", ling, "polling")
+      repair.call
+      expect { refresh }.not_to raise_error
+      expect(stored).to be_nil
+    end
+
+    it "is left to an update that is waiting to be written" do
+      repair = break_writes
+      repository.notify("features", [ling, orm], "polling")
+      repair.call
+      allow(repository).to receive(:settled_revision).and_return(nil)
+      refresh
+      expect(stored).to be_nil
+    end
+  end
+
+  # redis_store.refresh_keeps_renames, for the rest of FeatureHub's copy
+  it "does not replace FeatureHub's lock, value and strategies with those of the same version" do
+    old = ling.merge("value" => "keep silent", "l" => true, "strategies" => [{ "id" => "fiona", "percentage" => 1 }])
+    seed([old, orm])
+    store
+    repository.notify("features", [ling, orm], "polling")
+    seed([old, feature("orm", 2)])
+    store.send(:refresh)
+    expect(repository.extract_feature_state).to contain_exactly(ling, feature("orm", 2))
+    empty.call
+    repository.notify("feature", tofu, "polling")
+    expect(stored).to contain_exactly(ling, feature("orm", 2), tofu)
+  end
+
+  # the same, for one that came as a single feature with no full set before it
+  %w[before after].each do |moment|
+    { "key" => "sirilak", "value" => "keep silent" }.each do |field, new|
+      it "keeps the #{field} FeatureHub sent alone #{moment} the store was created" do
+        sent = ling.merge(field => new)
+        seed([ling, orm])
+        store if moment == "after"
+        repository.notify("feature", sent, "polling")
+        store
+        expect(repository.extract_feature_state).to contain_exactly(sent, orm)
+        seed([ling, feature("orm", 2)])
+        store.send(:refresh)
+        expect(repository.extract_feature_state).to contain_exactly(sent, feature("orm", 2))
+        seed([feature("ling", 2), feature("orm", 2)])
+        store.send(:refresh)
+        expect(repository.extract_feature_state).to contain_exactly(feature("ling", 2), feature("orm", 2))
+      end
+    end
+  end
+
+  it "keeps a feature that came alone before the store was created, but not one that was then deleted" do
+    seed([orm])
+    [ling, tofu].each { |f| repository.notify("feature", f, "polling") }
+    repository.notify("delete_feature", tofu, "polling")
+    store
+    expect(held).to eq(%w[ling orm])
+  end
+
+  # featurehub-protocol.yaml transport.replaced_connection.stores
+  it "works again once the connection has been replaced" do
+    store
+    repository.new_connection
+    repository.notify("features", [ling], "polling")
+    repository.connection_ended(repository.connection, :connection_failed)
+    repository.connection_detached
+    repository.new_connection
+    repository.notify("features", [ling, orm], "polling")
+    expect(stored).to contain_exactly(ling, orm)
+    seed([ling, orm, tofu])
+    store.send(:refresh)
+    expect([held, repository.ready?]).to eq([%w[ling orm tofu], true])
   end
 
   # redis_store.on_update.before_a_full_set

@@ -58,6 +58,12 @@ module FeatureHub
         @reconciling = false
         # Whether the store has been read, even if it had nothing
         @first_read = false
+        # Whether anything has been found in the store, even by a write that then failed
+        @found_any = false
+        # Whether a full set could not be written to a store in which this process has never seen or stored any
+        @never_filled = false
+        # Whether the last read of a refresh found that nothing is stored
+        @found_none = false
         @read_only = config.read_only?
 
         refresh_timeout = @read_only ? options.read_only_refresh_timeout : options.refresh_timeout
@@ -197,7 +203,27 @@ module FeatureHub
       def refresh
         reconcile if @reconciling
         # what is stored is not to replace what FeatureHub sent, which is still to be written
-        check_for_updates unless @reconciling
+        return if @reconciling
+
+        @found_none = false
+        check_for_updates
+        fill if @never_filled && @found_none
+      end
+
+      # Writes the features to a store that has never had any, as nothing else would until FeatureHub has a change. An
+      # update that is waiting writes them itself.
+      def fill
+        return if @repository.settled_revision.nil?
+
+        @mutex.synchronize do
+          # it is not to bring back what was deleted from a store that had some
+          write(@known_features) { [] } if connected? && @never_filled && !had_features?
+        end
+      end
+
+      # Whether the store has ever had features that this process has seen, or written
+      def had_features?
+        @found_any || !@last_features.nil?
       end
 
       # Loads the stored features if they are not the ones this process last saw. If none are stored, changes nothing.
@@ -235,7 +261,17 @@ module FeatureHub
       # them: FeatureHub's are written instead, as when a full set arrives later.
       def load_features
         @reconciling = true
+        @mutex.synchronize { note_sent_alone }
         refresh
+      end
+
+      # What arrived alone before this followed the repository, as process_update would have
+      def note_sent_alone
+        return unless @repository.respond_to?(:features_sent_alone)
+
+        alone = @repository.features_sent_alone
+        @sent = alone.merge(@sent)
+        @unwritten = merge_features(@unwritten, alone.values)
       end
 
       # If the store cannot be read, the next refresh or update tries again. The features are taken from the repository
@@ -310,7 +346,16 @@ module FeatureHub
 
       # The stored features as they would be if no write had been given up
       def with_given_up(stored)
-        as_changed(merge_features(without_unremoved(stored), @unwritten))
+        as_sent(as_changed(merge_features(without_unremoved(stored), @unwritten)))
+      end
+
+      # One that has the version FeatureHub sent this process stays as it was sent: the stored one may be from before it
+      # was renamed, or have another lock, value or strategies.
+      def as_sent(features)
+        features.map do |feature|
+          sent = @sent[feature["id"]]
+          sent && version_of(sent) == version_of(feature) ? sent : feature
+        end
       end
 
       # Remembers FeatureHub's features that this process has seen with another key or type at the same version
@@ -337,6 +382,8 @@ module FeatureHub
 
       def read_for_refresh
         features, sha = read_changes
+        @found_none = features.nil?
+        @found_any ||= !@found_none
         # whether or not they are used, a full set that is waiting removes those it leaves out
         @last_features = features if features
         [features, sha, @remembered]
@@ -381,6 +428,8 @@ module FeatureHub
 
         @unwritten = merge_features(@unwritten, incoming)
         @unremoved = merge_features(@unremoved, removed)
+        # one that is too large stays so until FeatureHub changes it
+        @never_filled = !@known_features.nil? && !had_features? && !(error && permanent?(error))
         attempts = error && permanent?(error) ? "" : " after #{@retry_update_count} attempts"
         reason = ": #{EdgeUrl.error_kind(error)}" if error
         @logger&.error("[featurehubsdk] failed to update #{name}#{attempts}#{reason}")
@@ -390,6 +439,7 @@ module FeatureHub
       def attempt_write(incoming)
         features = nil
         done = exchange do |stored, stored_sha|
+          @found_any ||= !stored.nil?
           # if nothing is stored, a lone feature must not be taken for the full set
           base = stored || base_when_empty
           base &&= as_changed(base)
@@ -408,8 +458,7 @@ module FeatureHub
       end
 
       # Called with what is stored, once it has been read or written. The known features are what to write again if the
-      # store loses them. One that has the version FeatureHub sent this process stays as it was sent: the stored one may
-      # be from before it was renamed.
+      # store loses them.
       def remember(features, sha)
         @last_sha = sha
         @remembered += 1
@@ -417,10 +466,8 @@ module FeatureHub
         stored = ids_and_features(features)
         # an older copy in the store does not count
         @unwritten = @unwritten.reject { |f| stored[f["id"]] && version_of(stored[f["id"]]) >= version_of(f) }
-        @known_features = with_given_up(features).map do |feature|
-          other = @sent[feature["id"]]
-          other && version_of(other) == version_of(feature) ? other : feature
-        end
+        @known_features = with_given_up(features)
+        @never_filled = false
       end
 
       # What an update is added to if the store holds nothing; nil to write nothing

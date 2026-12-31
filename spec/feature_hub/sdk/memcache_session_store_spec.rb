@@ -945,7 +945,7 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       %i[add set_cas].each do |command|
         allow(client).to receive(command).and_wrap_original do |original, *args, **options, &block|
           # Dalli's set, with which these tests seed the store, is a set_cas with 0
-          raise Dalli::NetworkError, "kohn kaen is offline" if broken && args[2] != 0
+          raise Dalli::NetworkError, "kohn kaen is offline" if broken && (command == :add || args[2] != 0)
 
           original.call(*args, **options, &block)
         end
@@ -962,6 +962,15 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       end
       -> { broken = false }
     end
+  end
+
+  # feature-store.yaml redis_store.attach.on_error.never_filled
+  it "does not try a first set that is too large again" do
+    store
+    allow(client).to receive(:add).and_raise(Dalli::ValueOverMaxSize, "kwong")
+    config.repository.notify("features", [ling], "polling")
+    store.send(:refresh)
+    expect(client).to have_received(:add).once
   end
 
   describe "in read-only mode" do

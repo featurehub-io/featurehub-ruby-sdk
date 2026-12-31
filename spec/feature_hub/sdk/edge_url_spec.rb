@@ -37,7 +37,7 @@ RSpec.describe "the URL of a request to FeatureHub" do
   # The stream can have connected again before it was closed
   def target_after(streamed)
     loop do
-      target = targets.pop(timeout: 3)
+      target = targets.pop(timeout: 3) || raise("there was no request")
       return target unless target == streamed
     end
   end

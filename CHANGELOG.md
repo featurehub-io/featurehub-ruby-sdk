@@ -88,13 +88,16 @@ now stays deleted, and the next write removes it.
 - fix: a damaged set of stored features, such as `[{}]`, removed every feature. It is now ignored until it is repaired, or
 FeatureHub's features are written over it. If only some entries are damaged, the others are used.
 - fix: if Redis or Memcache could not be reached at the start, features that had been removed from FeatureHub stayed there.
-- fix: a stored copy of a feature could undo a change of its key or type.
+- fix: a stored copy of a feature could undo a change of its key, type, lock, value or rollout strategies, if it had the
+same version as FeatureHub's.
 - fix: a change that could not be written to the store could be lost, or a removed feature could come back, when
 FeatureHub next sent every feature.
 - fix: if every feature that FeatureHub sent first could not be written to the store, the next refresh replaced them with
 the stored ones, and features that FeatureHub had removed stayed in the store. If they arrived before
-the store was first read, each refresh now tries to write them again. Otherwise the next update from FeatureHub does.
-- fix: a single feature that arrived before FeatureHub had sent every feature could be stored with an older version.
+the store was first read, or nothing has ever been stored, each refresh now tries to write them again. Otherwise the
+next update from FeatureHub does.
+- fix: a single feature that arrived before FeatureHub had sent every feature could be stored with an older version, or be
+replaced by a stored copy of the same version if it arrived before the store was created.
 - fix: a feature whose version is not a number made the whole update fail. It is now skipped, like one without a version.
 - fix: a process whose first update was a single feature could wait for `refresh_timeout` to load the stored features.
 - fix: a single feature that arrived while the store was empty was lost when another process stored every feature.

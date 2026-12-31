@@ -61,7 +61,9 @@ RSpec.describe "what is logged" do
     it "looks up nothing with #{mode}, if its host name has an escape" do
       sockets = { Socket => %i[getaddrinfo tcp], TCPSocket => %i[open new], Addrinfo => %i[getaddrinfo] }
       sockets.each { |type, names| names.each { |name| allow(type).to receive(name).and_raise("Fwend") } }
-      %w[http://Always%40omu.co/ http://always%2Fx https://always%C3%A9/].each do |url|
+      %w[http://Always%40omu.co/ http://always%2Fx https://always%C3%A9/ http://always%25x/ //always%25x/
+         http:/always%25x/ http:///always%61x/ https:///ling@always%C3%A9 http:/\\always%61x/ http:\\/always%61x/
+         \\\\always%61x/ http:///\\//always%61x/].each do |url|
         expect do
           config = FeatureHub::Sdk::FeatureHubConfig.new(url, ["omuco/isaan/ling*orm"])
           config.public_send(mode, *(30 unless mode == :use_streaming_edge_service))
@@ -72,7 +74,8 @@ RSpec.describe "what is logged" do
     end
 
     it "says only that the URL is not valid with #{mode}, if its host name has an escape" do
-      %w[%40omu.co/ %2Fx %C3%A9/?token=wonder].product(["http://", "http://fwend:x@", ""]).each do |rest, start|
+      starts = ["http://", "http://fwend:x@", "//", ""]
+      %w[%40omu.co/ %2Fx %25x/ %C3%A9/?token=wonder].product(starts).each do |rest, start|
         use("#{start}Always#{rest}", mode) { |config| config.feature_updater.update("tofu", lock: true) }
       rescue StandardError => e
         expect(e).to be_a(URI::InvalidURIError) unless start.empty?

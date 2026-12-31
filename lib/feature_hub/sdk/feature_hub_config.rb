@@ -265,8 +265,8 @@ module FeatureHub
             @edge_maker = Thread.current
             @edge_wanted
           end
-          edge_service = make_edge_service(wanted)
-          return edge_service if edge_service
+          edge_service, superseded = make_edge_service(wanted)
+          return edge_service unless superseded
         end
       end
       # rubocop:enable Naming/AccessorMethodName
@@ -369,17 +369,18 @@ module FeatureHub
         end
       end
 
-      # Without the lock, as an application's own provider can wait for a thread that needs it. Returns nil if it is not
-      # wanted any more, because the config was closed or is to have another.
+      # Without the lock, as an application's own provider can wait for a thread that needs it. Returns it, which is nil
+      # if the provider has none to give, and whether it is not wanted any more, because the config was closed or is to
+      # have another.
       def make_edge_service(wanted)
         made = create_edge_service
-        used = @edge_lock.synchronize { @edge_service = made if wanted == @edge_wanted }
-        return used if used
+        used = @edge_lock.synchronize { (wanted == @edge_wanted).tap { |is| @edge_service = made if is } }
+        return [made, false] if used
 
         @repository.connection_not_made if @repository.respond_to?(:connection_not_made)
         @repository.connection_detached if @repository.respond_to?(:connection_detached)
         made&.close
-        nil
+        [nil, true]
       ensure
         @edge_lock.synchronize do
           @edge_maker = nil
@@ -393,6 +394,11 @@ module FeatureHub
         # an application's own repository need not know about connections
         @repository.new_connection if @repository.respond_to?(:new_connection)
         edge_service = @edge_service_provider.call(@repository, @api_keys, @edge_url, @logger)
+        if edge_service.nil?
+          @repository.connection_not_made if @repository.respond_to?(:connection_not_made)
+          return
+        end
+
         # nor need its own edge service be one of these
         edge_service.connected if edge_service.respond_to?(:connected)
         header = @one_user.header
