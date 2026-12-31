@@ -105,6 +105,8 @@ replaced by a stored copy of the same version if it arrived before the store was
 - fix: a feature that was renamed in FeatureHub stayed in the store under its old key until it changed again. The next
 change of any feature now stores the new key, or type if that was changed. The rename alone is not a reason to write, as
 it does not change the version.
+- fix: if the store was emptied, a feature that FeatureHub had sent again with only its lock changed, say, was written as it
+was before.
 - fix: if the store was emptied, a feature that another process had stored with a new key was written with its old one.
 
 Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0):
@@ -188,6 +190,11 @@ failed. They now share the one request, and building the context again makes ano
 arrived, and for good if the request failed. They are now not set until then, so your defaults apply. Use a config and a
 context for one user only: for another user, close the config and create a new one.
 - fix: a stream closed while connecting, or waiting to retry, could stay open.
+- a connection listener can wait for another thread that makes a new connection, changes the context or reads a feature.
+- an edge service provider of your own that returns `nil` raises an `ArgumentError` that says so. `init` used to raise a
+`NoMethodError`.
+- fix: an edge service of your own that raised an error when it was given a context was not given it again until the
+context changed.
 - fix: an Edge URL that ended with more than one slash was not found.
 - fix: streaming ignored FeatureHub saying that an environment is stale, or that the connection has failed.
 - fix: a feature that did not say whether it was locked was treated as missing. A feature without a version or type is

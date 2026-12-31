@@ -60,6 +60,8 @@ module FeatureHub
         @first_read = false
         # Whether anything has been found in the store, even by a write that then failed
         @found_any = false
+        # What a write found there before it failed, until there has been another read or write
+        @found = nil
         # Whether a full set could not be written to a store in which this process has never seen or stored any
         @never_filled = false
         # Whether the last read of a refresh found that nothing is stored
@@ -108,8 +110,8 @@ module FeatureHub
       def process_update(feature, source)
         follow(source) do
           note_changed([feature])
-          @sent[feature["id"]] = feature
-          @known_features &&= merge_features(@known_features, [feature])
+          note_sent(feature)
+          @known_features &&= as_sent(merge_features(@known_features, [feature]))
           @unremoved = without(@unremoved, [feature["id"]])
 
           write([feature]) { [] }
@@ -290,6 +292,7 @@ module FeatureHub
           # raises if it still cannot be read
           stored, = read_changes
           @first_read = true
+          @found_any ||= !stored.nil?
           # only once: what another process adds before this is written is not one that FeatureHub left out
           @last_features = stored if stored && features
         end
@@ -356,6 +359,12 @@ module FeatureHub
           sent = @sent[feature["id"]]
           sent && version_of(sent) == version_of(feature) ? sent : feature
         end
+      end
+
+      # A late one that is older is not used
+      def note_sent(feature)
+        last = @sent[feature["id"]]
+        @sent[feature["id"]] = feature unless last && version_of(last) > version_of(feature)
       end
 
       # Remembers FeatureHub's features that this process has seen with another key or type at the same version
@@ -440,6 +449,7 @@ module FeatureHub
         features = nil
         done = exchange do |stored, stored_sha|
           @found_any ||= !stored.nil?
+          @found = stored if stored
           # if nothing is stored, a lone feature must not be taken for the full set
           base = stored || base_when_empty
           base &&= as_changed(base)
@@ -463,6 +473,7 @@ module FeatureHub
         @last_sha = sha
         @remembered += 1
         @last_features = features
+        @found = nil
         stored = ids_and_features(features)
         # an older copy in the store does not count
         @unwritten = @unwritten.reject { |f| stored[f["id"]] && version_of(stored[f["id"]]) >= version_of(f) }
@@ -472,6 +483,9 @@ module FeatureHub
 
       # What an update is added to if the store holds nothing; nil to write nothing
       def base_when_empty
+        # another process can have stored newer versions than this one has had
+        return with_given_up(@found) if @found && @known_features
+
         @known_features || @last_features
       end
 

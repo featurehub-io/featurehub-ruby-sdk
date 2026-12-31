@@ -63,7 +63,7 @@ RSpec.describe "what is logged" do
       sockets.each { |type, names| names.each { |name| allow(type).to receive(name).and_raise("Fwend") } }
       %w[http://Always%40omu.co/ http://always%2Fx https://always%C3%A9/ http://always%25x/ //always%25x/
          http:/always%25x/ http:///always%61x/ https:///ling@always%C3%A9 http:/\\always%61x/ http:\\/always%61x/
-         \\\\always%61x/ http:///\\//always%61x/].each do |url|
+         \\\\always%61x/ http:///\\//always%61x/ http:always%61x/ http://\\/always%61x/].each do |url|
         expect do
           config = FeatureHub::Sdk::FeatureHubConfig.new(url, ["omuco/isaan/ling*orm"])
           config.public_send(mode, *(30 unless mode == :use_streaming_edge_service))

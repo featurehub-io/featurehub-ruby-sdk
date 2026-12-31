@@ -160,7 +160,7 @@ end
 config.edge_service_provider(->(*args) { MyEdgeService.new(*args) })
 ```
 
-If you call `force_new_edge_service`, the new one is given the header of the context that was built last through `carry_on(header)`. Keep it, and send it with the first request. Your code can return the same object again if it can start again after `close`, but only if `close` waits for anything it is still receiving: whatever arrives later is taken to be the new connection's. If it cannot wait, return a new object each time. The SDK's own edge services cannot, so create a new one of those each time.
+If you call `force_new_edge_service`, the new one is given the header of the context that was built last through `carry_on(header)`. Keep it, and send it with the first request. Your code can return the same object again if it can start again after `close`, but only if `close` waits for anything it is still receiving: whatever arrives later is taken to be the new connection's. No other thread may connect until that `close` has returned, either, by calling `config.init` or `new_context`, say. If you cannot be sure of both, return a new object each time. The SDK's own edge services cannot, so create a new one of those each time.
 
 ### 3. Check readiness and request feature state
 
@@ -388,6 +388,8 @@ It needs a client-evaluated API key. Server-evaluated features belong to one con
 
 Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
 
+**Create the store before you connect to FeatureHub**, which is before `config.init` and before the first context is built. One that is created later still attaches, but it may have missed what FeatureHub has already sent, such as a feature's new key.
+
 ```ruby
 # Requires the 'redis' gem: gem 'redis', '~> 5'
 store = FeatureHub::Sdk::RedisSessionStore.new(
@@ -437,6 +439,8 @@ Redis keys used, always written together in a `WATCH`/`MULTI`/`EXEC` transaction
 It needs a client-evaluated API key. Server-evaluated features belong to one context, so they must not be shared: with a server-evaluated key, several API keys, or none, the store logs an error and does not attach, and the SDK carries on without it. `store.connected?` tells you whether it attached.
 
 Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
+
+**Create the store before you connect to FeatureHub**, which is before `config.init` and before the first context is built. One that is created later still attaches, but it may have missed what FeatureHub has already sent, such as a feature's new key.
 
 ```ruby
 # Requires the 'dalli' gem, version 4 or 5: gem 'dalli', '~> 5'

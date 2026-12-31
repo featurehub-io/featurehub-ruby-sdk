@@ -239,6 +239,163 @@ RSpec.describe "a connection that replaces one that has stopped for good" do
     end
   end
 
+  # featurehub-protocol.yaml repository.connection_events.no_locks, conformance: listeners-still-true
+  describe "when a listener waits for another thread" do
+    let(:read) { [] }
+
+    # What the listener is told first, with everything it starts, has to end well before a request's time limit
+    def listen(&work)
+      config.add_connection_listener do |event|
+        told << event
+        next if told.size > 1
+
+        thread = Thread.new(&work)
+        read << (thread.join(3) ? :done : :hung)
+        thread.kill
+      end
+    end
+
+    def run(&block)
+      thread = Thread.new(&block)
+      expect(thread.join(6)).to be(thread)
+    end
+
+    works = { "replaces it, changes the plan and reads a flag" => true, "changes the plan and reads a flag" => false }
+    works.each do |name, replaces|
+      %i[use_polling_edge_service use_passive_polling_edge_service].each do |mode|
+        it "that #{name}, after it was made, with #{mode}" do
+          config.public_send(mode, 30)
+          context.build
+          listen do
+            status[:is] = 200
+            config.force_new_edge_service.poll if replaces
+            context.attribute_value("plan", "paid").build
+            read << context.string("shop")
+          end
+          status[:is] = 403
+          run { config.force_new_edge_service.poll }
+          expect(read).to eq([replaces ? "ling plan=paid" : nil, :done])
+          expect(config.connection_failed?).to be(!replaces)
+        end
+
+        it "that #{name}, while it was being made, with #{mode}" do
+          config.public_send(mode, 30)
+          context.build
+          polling = config.edge_service_provider
+          failed = nil
+          listen do
+            if replaces
+              config.edge_service_provider(polling)
+              config.init
+            end
+            context.attribute_value("plan", "paid").build
+            read << context.string("shop")
+          end
+          config.edge_service_provider(lambda do |repository, *args|
+            failed = polling.call(repository, *args)
+            allow(failed).to receive(:close).and_call_original
+            repository.notify("failed", nil)
+            failed
+          end)
+          run { config.init }
+          expect(read).to eq([replaces ? "ling plan=paid" : nil, :done])
+          expect(sent.last).to eq("plan=paid")
+          expect(config.connection_failed?).to be(!replaces)
+          next unless replaces
+
+          expect(config.get_or_create_edge_service).not_to be(failed)
+          expect(failed).to have_received(:close)
+          # nothing it says now is taken to be the newer one's
+          failed.send(:notify_failed, "failed", "polling")
+          expect([flags, config.repository.ready?, context.string("shop")])
+            .to eq([[false, false], true, "ling plan=paid"])
+        end
+      end
+    end
+  end
+
+  # conformance: replaced-while-being-made
+  [true, false].each do |same|
+    it "closes the older one, if that failed while it was being made, #{same ? "unless" : "as"} it is " \
+       "#{same ? "the same" : "another"} object" do
+      config.use_polling_edge_service(30)
+      context.build
+      own = Class.new(FeatureHub::Sdk::EdgeService) do
+        attr_accessor :calls
+
+        def poll = calls << :poll
+
+        def close = calls << :close
+
+        def carry_on(header) = calls << header
+      end
+      made = []
+      config.add_connection_listener { config.force_new_edge_service if made.size == 1 }
+      config.edge_service_provider(lambda do |repository, *args|
+        service = same && made.first ? made.first : own.new(repository, *args).tap { |s| s.calls = [] }
+        made << service
+        repository.notify("failed", nil) if made.size == 1
+        service
+      end)
+      config.init
+      expect(made.size).to eq(2)
+      expect(made.last.calls).to eq(same ? ["plan=free", "plan=free", :poll] : ["plan=free", :poll])
+      expect(made.first.calls).to eq(["plan=free", :close]) unless same
+      expect(config.get_or_create_edge_service).to be(made.last)
+      expect(config).not_to be_connection_failed
+    end
+  end
+
+  it "is closed, if the config is closed while it is being made" do
+    service = FeatureHub::Sdk::EdgeService.new(config.repository, config.api_keys, edge.url)
+    allow(service).to receive(:close)
+    config.edge_service_provider(lambda do |*|
+      config.close_edge
+      service
+    end)
+    expect(config.get_or_create_edge_service).to be_nil
+    expect(service).to have_received(:close).once
+  end
+
+  it "leaves the features it brought, but not ready, if it then cannot be made" do
+    config.use_polling_edge_service(30)
+    context.build
+    status[:is] = 403
+    config.force_new_edge_service.poll
+    config.edge_service_provider(lambda do |repository, *|
+      feature = { "id" => "1", "key" => "shop", "version" => 9, "type" => "STRING", "value" => "tofu" }
+      repository.notify("features", [feature], "own")
+      raise ArgumentError, "Fwend"
+    end)
+    expect { config.init }.to raise_error(ArgumentError)
+    expect([flags, config.repository.ready?]).to eq([[true, false], false])
+    expect(config.repository.value("shop")).to eq("tofu")
+  end
+
+  # conformance: transport-context-again
+  [false, true].each do |replaced|
+    it "is told the same context at the next build if it raised an error#{" and had replaced another" if replaced}" do
+      told = []
+      own = Class.new(FeatureHub::Sdk::EdgeService) do
+        define_method(:context_change) do |header|
+          told << header
+          raise ArgumentError, "Fwend" if told.size == 1
+        end
+      end
+      if replaced
+        config.use_polling_edge_service(30)
+        context.build
+      end
+      config.edge_service_provider(->(*args) { own.new(*args) })
+      expect { context.build }.to raise_error(ArgumentError)
+      expect(told).to eq(["plan=free"])
+      2.times { context.build }
+      expect(told).to eq(["plan=free"] * 2)
+      context.attribute_value("plan", "paid").build
+      expect(told.last).to eq("plan=paid")
+    end
+  end
+
   it "is told the plan again if the first attempt to make it failed" do
     config.use_polling_edge_service(30)
     context.build
@@ -255,7 +412,7 @@ RSpec.describe "a connection that replaces one that has stopped for good" do
     expect(keys).to eq(["plan=free"])
   end
 
-  describe "with a provider that has none to give" do
+  describe "with a provider that returns nothing" do
     let(:asked) { [] }
 
     before do
@@ -267,19 +424,19 @@ RSpec.describe "a connection that replaces one that has stopped for good" do
       })
     end
 
-    it "asks it once, and does without" do
-      expect(config.init).to be(config)
+    it "asks it once, and says so" do
+      expect { config.init }.to raise_error(ArgumentError, /returned nothing/)
       expect(asked.size).to eq(1)
     end
 
     it "asks it once for a new context too" do
-      expect(config.new_context).to be_a(FeatureHub::Sdk::ServerEvalFeatureContext)
+      expect { config.new_context }.to raise_error(ArgumentError, /returned nothing/)
       expect(asked.size).to eq(1)
     end
 
     it "says what happened to the last one still" do
       config.repository.notify("failed", nil)
-      config.init
+      expect { config.init }.to raise_error(ArgumentError)
       expect(config).to be_connection_failed
     end
   end

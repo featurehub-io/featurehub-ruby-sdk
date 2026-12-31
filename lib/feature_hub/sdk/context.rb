@@ -307,6 +307,10 @@ module FeatureHub
         @repo.not_ready! unless current || @repo.respond_to?(:change_of)
         # if it is the current one, this waits for its features, or asks again if they could not be fetched
         edge.context_change(new_header)
+      rescue StandardError
+        # it is told again when this is next built, though the context is the same
+        @told = nil
+        raise
       end
     end
   end

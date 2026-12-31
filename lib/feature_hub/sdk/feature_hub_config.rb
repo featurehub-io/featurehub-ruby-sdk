@@ -16,10 +16,10 @@ module FeatureHub
         connected
       end
 
-      # Called when the config starts to use this. An application's own provider can return the same object again.
-      def connected
-        # which of the repository's connections this is
-        @connection = @repository.connection if @repository.respond_to?(:connection)
+      # Called when the config starts to use this, as an application's own provider can return the same object again,
+      # with which of the repository's connections it is: that may have been replaced already
+      def connected(connection = nil)
+        @connection = connection || (@repository.connection if @repository.respond_to?(:connection))
       end
 
       # abstract
@@ -161,8 +161,9 @@ module FeatureHub
         # held to look at and change the connection, but not to use or close it, which can call the application
         @edge_lock = Monitor.new
         @edge_made = @edge_lock.new_cond
-        # the thread that is making a connection, if there is one
+        # the thread that is making a connection, if there is one, and what @edge_wanted was when it began
         @edge_maker = nil
+        @edge_making = nil
         # changes when the connection is taken away, so that one still being made is not used
         @edge_wanted = 0
         @extra_headers = {}
@@ -256,18 +257,24 @@ module FeatureHub
                 "read-only mode needs a RedisSessionStore or MemcacheSessionStore, created with this config"
         end
 
+        # those that are not wanted by the time they are made
+        superseded = []
         loop do
           wanted = @edge_lock.synchronize do
-            # whoever is making it may be waiting for this thread's work, but not for its connection
-            @edge_made.wait(0.1) while @edge_maker&.alive? && @edge_maker != Thread.current
-            return @edge_service if @edge_service || @closed || @edge_maker == Thread.current
+            @edge_made.wait(0.1) while wait_for_maker?
+            return @edge_service if @edge_service || @closed || (maker? && (@edge_maker == Thread.current || telling?))
 
             @edge_maker = Thread.current
-            @edge_wanted
+            @edge_making = @edge_wanted
           end
-          edge_service, superseded = make_edge_service(wanted)
-          return edge_service unless superseded
+          edge_service, used = make_edge_service(wanted)
+          return edge_service if used
+
+          superseded << edge_service
         end
+      ensure
+        # an application's own provider can have returned the same object again
+        superseded&.uniq(&:object_id)&.each { |old| old.close unless old.equal?(@edge_service) }
       end
       # rubocop:enable Naming/AccessorMethodName
 
@@ -358,6 +365,21 @@ module FeatureHub
         @client_evaluated = true
       end
 
+      # Whether another thread is making the connection that is wanted. One that has been replaced is not waited for.
+      def maker?
+        @edge_maker&.alive? && (@edge_making == @edge_wanted || @edge_maker == Thread.current)
+      end
+
+      # Whoever is making it may be waiting for this thread's work, though not for its connection, but for one thing: a
+      # listener that it is telling of a failure can wait for anything. There is no connection yet, then.
+      def wait_for_maker?
+        maker? && @edge_maker != Thread.current && !telling?
+      end
+
+      def telling?
+        @repository.respond_to?(:telling?) && @repository.telling?(@edge_maker)
+      end
+
       def take_edge_service
         @edge_lock.synchronize do
           edge_service = @edge_service
@@ -369,48 +391,53 @@ module FeatureHub
         end
       end
 
-      # Without the lock, as an application's own provider can wait for a thread that needs it. Returns it, which is nil
-      # if the provider has none to give, and whether it is not wanted any more, because the config was closed or is to
-      # have another.
+      # Without the lock, as an application's own provider can wait for a thread that needs it. Returns it, and
+      # whether it is used: it is not if the config was closed meanwhile, or is to have another.
       def make_edge_service(wanted)
-        made = create_edge_service
+        made, connection = create_edge_service
         used = @edge_lock.synchronize { (wanted == @edge_wanted).tap { |is| @edge_service = made if is } }
-        return [made, false] if used
+        return [made, true] if used
 
-        @repository.connection_not_made if @repository.respond_to?(:connection_not_made)
-        @repository.connection_detached if @repository.respond_to?(:connection_detached)
-        made&.close
-        [nil, true]
+        # unless another thread has made one meanwhile
+        @repository.connection_not_made(connection, detach: true) if @repository.respond_to?(:connection_not_made)
+        [made, false]
       ensure
         @edge_lock.synchronize do
-          @edge_maker = nil
+          @edge_maker = nil if @edge_maker == Thread.current
           @edge_made.broadcast
         end
       end
 
+      # Returns it, and which of the repository's connections it is
       def create_edge_service
         return create_null_provider(@repository, @api_keys, @edge_url, @logger) if @read_only
 
         # an application's own repository need not know about connections
-        @repository.new_connection if @repository.respond_to?(:new_connection)
+        connection = @repository.new_connection if @repository.respond_to?(:new_connection)
         edge_service = @edge_service_provider.call(@repository, @api_keys, @edge_url, @logger)
-        if edge_service.nil?
-          @repository.connection_not_made if @repository.respond_to?(:connection_not_made)
-          return
-        end
+        raise ArgumentError, "the edge service provider returned nothing" if edge_service.nil?
 
         # nor need its own edge service be one of these
-        edge_service.connected if edge_service.respond_to?(:connected)
+        edge_service.connected(connection) if edge_service.respond_to?(:connected)
         header = @one_user.header
         if header && edge_service.respond_to?(:carry_on)
           # what the first request brings is this context's, before it is built again
-          @repository.context_changed(header) if @repository.respond_to?(:context_changed)
+          while_connected(connection) do
+            @repository.context_changed(header) if @repository.respond_to?(:context_changed)
+          end
           edge_service.carry_on(header)
         end
-        edge_service
+        [edge_service, connection]
       rescue StandardError
-        @repository.connection_not_made if @repository.respond_to?(:connection_not_made)
+        @repository.connection_not_made(connection) if @repository.respond_to?(:connection_not_made)
         raise
+      end
+
+      # Another thread can have replaced it already
+      def while_connected(connection, &)
+        return yield unless connection && @repository.respond_to?(:while_connected)
+
+        @repository.while_connected(connection, &)
       end
 
       def create_polling_edge_provider(repo, api_keys, edge_url, logger)

@@ -43,6 +43,32 @@ RSpec.describe "one connection" do
     raise "it did not happen"
   end
 
+  # repository.connection_events.no_locks: the listener is called by the stream's own thread
+  { "a failure" => "event: failure\ndata: {}\n\n",
+    "a stale environment" => "event: config\ndata: {\"edge.stale\":true}\n\n" }.each do |name, event|
+    it "can be replaced by another thread, which a listener that was told of #{name} waits for" do
+      ended = Queue.new
+      first = true
+      allow(stream).to receive(:call).and_wrap_original do |original, request|
+        next original.call(request) unless first
+
+        first = false
+        request.stream(event)
+      end
+      config.add_connection_listener do
+        thread = Thread.new do
+          config.force_new_edge_service.poll
+          wait_until { config.repository.ready? }
+          config.value("shop")
+        end
+        ended << (thread.join(4) ? thread.value : :hung)
+        thread.kill
+      end
+      config.init
+      expect(ended.pop(timeout: 5)).to eq("ling")
+    end
+  end
+
   # An answer that is already being read when the connection is replaced
   describe "that has been replaced" do
     let(:newer) do
@@ -292,6 +318,29 @@ RSpec.describe "one connection" do
       expect(made.last).to have_received(:close).once
       expect(newer).not_to have_received(:close)
       expect(entered).to be_empty
+    end
+
+    it "is made only once more if another thread replaces it, though the first is done sooner" do
+      begun = Queue.new
+      gates = Array.new(2) { Queue.new }
+      made = []
+      config.edge_service_provider(lambda do |*args|
+        made << FeatureHub::Sdk::EdgeService.new(*args)
+        own = made.last
+        gate = gates[made.size - 1]
+        begun << true
+        gate&.pop(timeout: 3)
+        own
+      end)
+      first = Thread.new { config.get_or_create_edge_service }
+      begun.pop(timeout: 3)
+      second = Thread.new { config.force_new_edge_service }
+      begun.pop(timeout: 3)
+      gates.first << true
+      expect(first.join(0.3)).to be_nil
+      gates.last << true
+      expect([first.value, second.value]).to eq([made.last] * 2)
+      expect(made.size).to eq(2)
     end
 
     it "can be made by another caller if it fails" do

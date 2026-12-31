@@ -232,9 +232,9 @@ module FeatureHub
 
       def mark_environment_stale: -> void
 
-      def new_connection: -> void
+      def new_connection: -> Integer?
 
-      def connection_not_made: -> void
+      def connection_not_made: (?Integer? connection, ?detach: bool) -> void
 
       def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
     end
@@ -294,9 +294,9 @@ module FeatureHub
 
       def mark_environment_stale: -> void
 
-      def new_connection: -> void
+      def new_connection: -> Integer?
 
-      def connection_not_made: -> void
+      def connection_not_made: (?Integer? connection, ?detach: bool) -> void
 
       def connection_detached: -> void
 
@@ -403,7 +403,7 @@ module FeatureHub
 
       def carry_on: (String header) -> void
 
-      def connected: -> void
+      def connected: (?Integer? connection) -> void
 
       def self.refresh: (untyped edge, ?untyped logger) -> void
     end

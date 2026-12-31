@@ -85,7 +85,8 @@ module FeatureHub
         ensure
           @context_lock.exit
         end
-        return if !changed && @context_loaded
+        # once it has been rejected there is nothing to wait for, and a listener told of that can be waiting for this
+        return if @stopped || (!changed && @context_loaded)
 
         # An application's own repository, which is being given features, is asking. A timer's request does not hold the
         # request lock, and must not wait for it here: whoever holds it could be waiting for this.

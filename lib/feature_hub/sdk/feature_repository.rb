@@ -60,6 +60,9 @@ module FeatureHub
         @round = @rounds = 0
         # what to go back to if the new connection cannot be made, and what listeners were not told as it was being made
         @last_events = nil
+        @was_ready = false
+        # the threads that are calling a connection listener
+        @telling = []
         @untold = []
       end
 
@@ -190,27 +193,35 @@ module FeatureHub
         listener
       end
 
-      # Called when there is a new connection, as what happened to the last one no longer applies
+      # Called when there is a new connection, as what happened to the last one no longer applies. Returns which it is.
       def new_connection
         @update_lock.synchronize do
           @connection += 1
           @change += 1
           @last_events = [@connection_events, @round]
+          @was_ready = @ready
           @untold = []
           @connection_events = []
           @round = @rounds += 1
           @current_context = ""
+          @connection
         end
       end
 
-      # Called if the new connection could not be made, so what happened to the last one still applies
-      def connection_not_made
+      # Called if the new connection could not be made, or is not to be used, so what happened to the last one still
+      # applies. If there is another by now, nothing changes.
+      def connection_not_made(connection = @connection, detach: false)
         untold = @update_lock.synchronize do
+          next [] if connection && connection != @connection
+
+          connection_detached if detach
           # it was given up before it was begun
           next [] unless @last_events
 
           @connection_events, @round = @last_events
           @last_events = nil
+          # nothing will bring any features it gave up to date
+          @ready &&= @was_ready
           @untold.tap { @untold = [] }
         end
         untold.each { |listener, event, round| tell(listener, event, round) }
@@ -222,6 +233,11 @@ module FeatureHub
           @connection += 1
           @change += 1
         end
+      end
+
+      # Whether the thread is calling a connection listener, which can be waiting for another thread
+      def telling?(thread)
+        @telling.include?(thread)
       end
 
       # Runs the block, during which there can be no other connection, if this is the current one
@@ -372,9 +388,16 @@ module FeatureHub
         end
         return unless current
 
-        listener.call(event)
+        calling { listener.call(event) }
       rescue StandardError => e
         @logger&.error("[featurehubsdk] a connection listener failed: #{EdgeUrl.error_text(e)}")
+      end
+
+      def calling
+        @update_lock.synchronize { @telling += [Thread.current] }
+        yield
+      ensure
+        @update_lock.synchronize { @telling.delete_at(@telling.index(Thread.current)) }
       end
 
       def apply_update(status, data, source = "unknown", only_source: false)
@@ -413,7 +436,7 @@ module FeatureHub
           # it cannot be mixed with features from before a change of context
           unless @awaiting
             update_feature(data) unless STORE_SOURCES.include?(source) && out_of_date?(data, held_by_id)
-            @sent_alone[data["id"]] = data unless @feature_hub_set || STORE_SOURCES.include?(source)
+            note_sent_alone(data) unless @feature_hub_set || STORE_SOURCES.include?(source)
             @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
             @ready = true
           end
@@ -426,6 +449,12 @@ module FeatureHub
           notify_raw_listeners_async { |l| l.delete_feature(data, source) }
           @logger&.debug("[featurehubsdk] delete from #{source} of #{name_of(data)}")
         end
+      end
+
+      # A late one that is older is not used
+      def note_sent_alone(feature)
+        last = @sent_alone[feature["id"]]
+        @sent_alone[feature["id"]] = feature unless last && last["version"] > feature["version"]
       end
 
       def full_set?(status, data)
