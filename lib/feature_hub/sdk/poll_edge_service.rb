@@ -180,13 +180,28 @@ module FeatureHub
       # Until a request for the newest context has ended, since the one given. Whoever else is waiting may make it.
       def fetch_newest(last_request, closed)
         loop do
-          @request_lock.synchronize do
+          return unless wait_for_request_lock
+
+          begin
             ended = @last_request && !@last_request.equal?(last_request)
             return if @context_loaded || ended || @stopped || (@cancel && !closed)
 
             fetch_context
+          ensure
+            @request_lock.exit
           end
         end
+      end
+
+      # Returns whether it is held. Once this has stopped for good there is nothing to wait for, and it can be held for
+      # as long as a listener that is told of that takes.
+      def wait_for_request_lock
+        until @request_lock.try_enter
+          return false if @stopped
+
+          sleep(0.01)
+        end
+        true
       end
 
       # Once closed, it fetches the features but does not start polling again
@@ -220,15 +235,17 @@ module FeatureHub
       end
 
       def poll_with_interval
-        return if active
-
         # deciding to make the request and making it are one step, or a context's could be made in between
-        @request_lock.synchronize do
+        return if active || !wait_for_request_lock
+
+        begin
           return unless @interval.zero? ? first_poll? : create_task?
 
           get_updates
 
           @task_lock.synchronize { @task&.execute } # could have been shutdown
+        ensure
+          @request_lock.exit
         end
       end
 
@@ -318,7 +335,7 @@ module FeatureHub
             success(resp, context, change, request)
           when 236
             success(resp, context, change, request)
-            notify_stale if stop_for(change, request) && !@cancel
+            notify_stale { request_ended(change) } if stop_for(change, request) && !@cancel
           when 400..499 # the key is not accepted, and asking again will not change that
             rejected(resp.status, change, request)
           when 503 # dacha busy
@@ -352,7 +369,7 @@ module FeatureHub
 
         @logger&.error("featurehub: API key rejected with status #{status}, stopping polling")
         # if closed, it is no longer the repository's connection
-        notify_failed("failed", "polling") unless closed
+        notify_failed("failed", "polling") { request_ended(change) } unless closed
       end
 
       def success(resp, context, change, request)

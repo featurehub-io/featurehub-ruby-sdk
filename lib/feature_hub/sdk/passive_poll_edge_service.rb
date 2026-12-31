@@ -55,6 +55,7 @@ module FeatureHub
       def enter_request_lock
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         until @request_lock.try_enter
+          return false unless active
           return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) - started >= @timeout
 
           sleep(0.01)

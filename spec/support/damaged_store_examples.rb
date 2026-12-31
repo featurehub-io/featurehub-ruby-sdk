@@ -620,6 +620,25 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
     expect([held, repository.ready?]).to eq([%w[ling orm], true])
   end
 
+  # featurehub-protocol.yaml repository.connection_events.no_locks
+  it "is created without waiting for another listener, and loads what is stored once that has ended" do
+    allow(Concurrent::Future).to receive(:execute).and_call_original
+    entered = Queue.new
+    leave = Queue.new
+    listener = FeatureHub::Sdk::RawUpdateFeatureListener.new
+    allow(listener).to receive(:process_update) { [entered << true, leave.pop(timeout: 5)] }
+    repository.register_raw_update_listener(listener)
+    seed([ling, orm])
+    repository.notify("feature", tofu, "polling")
+    entered.pop(timeout: 3)
+    options.merge!(backoff_timeout: 300, retry_update_count: 10)
+    creating = Thread.new { store }
+    expect(creating.join(1.5)).to be(creating)
+    leave << true
+    100.times { held.size == 3 ? break : sleep(0.02) }
+    expect(held).to eq(%w[ling orm tofu])
+  end
+
   # featurehub-protocol.yaml transport.replaced_connection.stores
   it "works again once the connection has been replaced" do
     store

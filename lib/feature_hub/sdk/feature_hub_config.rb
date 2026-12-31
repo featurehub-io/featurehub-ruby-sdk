@@ -56,17 +56,20 @@ module FeatureHub
         true
       end
 
-      # Says that there will be no more updates, unless there is another connection by now
-      def notify_failed(status, source)
-        return @repository.notify(status, nil, source) unless @connection
+      # Says that there will be no more updates, unless there is another connection by now. The block is run before any
+      # listener is told, which can take for ever, to let go of whoever is waiting for this.
+      def notify_failed(status, source, &)
+        return @repository.connection_ended(@connection, :connection_failed, &) if @connection
 
-        @repository.connection_ended(@connection, :connection_failed)
+        yield if block_given?
+        @repository.notify(status, nil, source)
       end
 
-      def notify_stale
-        return @repository.mark_environment_stale unless @connection
+      def notify_stale(&)
+        return @repository.connection_ended(@connection, :environment_stale, &) if @connection
 
-        @repository.connection_ended(@connection, :environment_stale)
+        yield if block_given?
+        @repository.mark_environment_stale
       end
 
       # Runs the block if this context is the repository's current one too, and this its connection. Neither can change

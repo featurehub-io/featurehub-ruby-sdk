@@ -19,6 +19,9 @@ module FeatureHub
     #
     # A subclass has a SOURCE and a CLIENT_GEM, and implements open_client, read_changes and exchange.
     class SharedSessionStore < RawUpdateFeatureListener
+      # In seconds, for features to stop changing when reading what is stored
+      LONGEST_WAIT = 1.0
+
       # Attaches to the config's repository, loading any stored features before it returns. If it cannot attach it
       # logs why, and the SDK carries on without it.
       def initialize(connection_or_client, config, options)
@@ -233,8 +236,15 @@ module FeatureHub
         return read_stored if @read_only
 
         attempt = 0
-        while attempt < @retry_update_count
-          return if attempt.positive? && @closing.wait(@backoff_timeout / 1000.0)
+        # another listener can keep the repository from settling for as long as it likes
+        left = LONGEST_WAIT
+        while attempt < @retry_update_count && left.positive?
+          if attempt.positive?
+            wait = [@backoff_timeout / 1000.0, left].min
+            return if @closing.wait(wait)
+
+            left -= wait
+          end
           return if refreshed?
 
           attempt += 1

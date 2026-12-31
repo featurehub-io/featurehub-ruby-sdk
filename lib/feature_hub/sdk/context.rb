@@ -301,6 +301,9 @@ module FeatureHub
 
         @old_header = new_header
         @told = edge
+        # it was given this context as it was made
+        return if !knows_context && @repo.respond_to?(:answered?) && @repo.answered?(new_header)
+
         # first, so that nothing for the last context can make it ready again
         @repo.context_changed(new_header) if @repo.respond_to?(:context_changed)
         # the SDK's own does this as the context changes: here, it could undo the arrival of the new features

@@ -474,6 +474,10 @@ The features are one item, `{prefix}_{environment_id}_features`: an uncompressed
 - Memcache limits an item to 1 MB by default. If your features are larger, the store logs an error and does not write them. To raise the limit, set both memcached's `-I` option and Dalli's `value_max_bytes`.
 - In a web server that forks, create the store in the post-fork hook: a refresh timer started before the fork does not run in the workers.
 
+## Your logger
+
+A logger that you give the SDK is called while the SDK is in the middle of things, so it must not wait for another thread that uses the SDK: both could wait for ever. Writing to a file, to standard output or to a queue is fine.
+
 ## Read-only mode
 
 A process can get its features from Redis or Memcache alone, with no connection to FeatureHub. This suits processes that are short-lived or one of many, that cannot reach FeatureHub, or whose store credentials only allow reading:

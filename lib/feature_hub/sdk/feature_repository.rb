@@ -53,6 +53,8 @@ module FeatureHub
         # whether there has been a full set, and whether FeatureHub has sent one since the context last changed
         @full_set = false
         @feature_hub_current = false
+        # the connection, and the change of context, that FeatureHub's last full set was for
+        @answered = nil
         @logger = logger
         @connection_listeners = []
         @connection_events = []
@@ -143,6 +145,14 @@ module FeatureHub
         @update_lock.synchronize { @change if current_context?(header) }
       end
 
+      # Whether there is nothing more to ask this connection for this context: FeatureHub's features have arrived for
+      # it, or there will be no more. A store's are not FeatureHub's answer.
+      def answered?(header)
+        @update_lock.synchronize do
+          current_context?(header) && (@answered == [@connection, @change] || !@connection_events.empty?)
+        end
+      end
+
       def current_context?(header)
         @current_context == header.to_s
       end
@@ -162,7 +172,8 @@ module FeatureHub
       end
 
       # Called by a connection when there will be no more updates from it, with :connection_failed or
-      # :environment_stale. One that has been replaced says nothing about the new one.
+      # :environment_stale. One that has been replaced says nothing about the new one. The block is run once that is
+      # known, and before the listeners are told.
       def connection_ended(connection, event)
         telling = @update_lock.synchronize do
           return unless connection == @connection
@@ -171,6 +182,7 @@ module FeatureHub
           record_event(event)
         end
         warn_stale if telling && event == :environment_stale
+        yield if block_given?
         telling&.call
       end
 
@@ -424,6 +436,7 @@ module FeatureHub
           @awaiting = false
           @full_set = true
           @feature_hub_current ||= !STORE_SOURCES.include?(source)
+          @answered = [@connection, @change] unless STORE_SOURCES.include?(source)
           # another process's features, from a shared store, came from FeatureHub too, but a file's did not
           @feature_hub_set ||= !STORE_SOURCES.include?(source)
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready

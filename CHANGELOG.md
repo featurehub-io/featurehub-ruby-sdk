@@ -191,6 +191,8 @@ arrived, and for good if the request failed. They are now not set until then, so
 context for one user only: for another user, close the config and create a new one.
 - fix: a stream closed while connecting, or waiting to retry, could stay open.
 - a connection listener can wait for another thread that makes a new connection, changes the context or reads a feature.
+Nothing in the SDK waits for a listener to finish, but for creating a Redis or Memcache store, which can wait for a second.
+- a logger must not wait for another thread that uses the SDK. See "Your logger" in the README.
 - an edge service provider of your own that returns `nil` raises an `ArgumentError` that says so. `init` used to raise a
 `NoMethodError`.
 - fix: an edge service of your own that raised an error when it was given a context was not given it again until the

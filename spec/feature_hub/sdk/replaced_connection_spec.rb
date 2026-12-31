@@ -314,6 +314,68 @@ RSpec.describe "a connection that replaces one that has stopped for good" do
     end
   end
 
+  # repository.connection_events.no_locks: nothing is left waiting for a listener
+  describe "while a listener is still being told that the last one stopped" do
+    let(:entered) { Queue.new }
+    let(:leave) { Queue.new }
+
+    before do
+      config.add_connection_listener do
+        entered << true
+        leave.pop(timeout: 5)
+      end
+    end
+
+    after { leave << true }
+
+    def ends_soon(&block)
+      thread = Thread.new(&block)
+      expect(thread.join(1)).to be(thread)
+    ensure
+      thread.kill
+    end
+
+    { use_polling_edge_service: 30, use_passive_polling_edge_service: 30 }.each do |mode, interval|
+      [403, 236].each do |code|
+        describe "with #{mode} and a #{code}" do
+          before { config.public_send(mode, interval) }
+
+          it "does not hold up connecting, building the context, reading a flag, or closing" do
+            context.build
+            status[:is] = code
+            asking = Thread.new { config.force_new_edge_service.poll }
+            entered.pop(timeout: 3)
+            [-> { config.init }, -> { context.build }, -> { context.attribute_value("plan", "paid").build },
+             -> { context.string("shop") }, -> { config.close_edge }].each { |work| ends_soon(&work) }
+            leave << true
+            asking.join(3)
+          end
+
+          it "does not hold up whoever built the context, or was already waiting to connect" do
+            gate = Queue.new
+            allow(FeatureHub::Sdk::EdgeUrl).to receive(:parse_json).and_call_original
+            config.init if mode == :use_polling_edge_service
+            status[:is] = code
+            before = sent.size
+            service = config.get_or_create_edge_service
+            allow(service).to receive(:stop_for).and_wrap_original do |original, *args, &block|
+              gate.pop(timeout: 3)
+              original.call(*args, &block)
+            end
+            building = Thread.new { context.build }
+            50.times { sent.size > before ? break : sleep(0.02) }
+            connecting = Thread.new { service.poll }
+            sleep(0.05)
+            gate << true
+            entered.pop(timeout: 3)
+            expect([building.join(1), connecting.join(1)]).to eq([building, connecting])
+            expect(flags).to eq([code == 403, code == 236])
+          end
+        end
+      end
+    end
+  end
+
   # conformance: replaced-while-being-made
   [true, false].each do |same|
     it "closes the older one, if that failed while it was being made, #{same ? "unless" : "as"} it is " \
@@ -370,6 +432,30 @@ RSpec.describe "a connection that replaces one that has stopped for good" do
     expect { config.init }.to raise_error(ArgumentError)
     expect([flags, config.repository.ready?]).to eq([[true, false], false])
     expect(config.repository.value("shop")).to eq("tofu")
+  end
+
+  # polling_transport.context_changed.same_context, for an application's own
+  { "it has answered" => [["plan=free"], false], "it has failed" => [["plan=free"], true],
+    "it has not answered" => [%w[plan=free plan=free], nil] }.each do |state, (expected, fails)|
+    it "is #{fails.nil? ? "" : "not "}told the same context again by build once #{state}" do
+      config.use_polling_edge_service(30)
+      context.build
+      given = []
+      own = Class.new(FeatureHub::Sdk::EdgeService) do
+        define_method(:carry_on) { |header| given << header }
+        define_method(:context_change) { |header| given << header }
+      end
+      config.edge_service_provider(->(*args) { own.new(*args) })
+      config.init
+      feature = { "id" => "1", "key" => "shop", "version" => 9, "type" => "STRING", "value" => "tofu" }
+      config.repository.receiver_for("plan=free").notify("features", [feature], "own") if fails == false
+      config.repository.notify("failed", nil) if fails
+      2.times { context.build }
+      expect(given).to eq(expected)
+      expect(context.string("shop")).to eq("tofu") if fails == false
+      %w[paid free].each { |plan| context.attribute_value("plan", plan).build }
+      expect(given.last(2)).to eq(%w[plan=paid plan=free])
+    end
   end
 
   # conformance: transport-context-again
