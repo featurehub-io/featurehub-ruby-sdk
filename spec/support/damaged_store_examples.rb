@@ -653,6 +653,19 @@ RSpec.shared_examples "a store that can be damaged, or out of reach" do
     expect(stored).to contain_exactly(feature("ling", 3), feature("orm", 2), tofu)
   end
 
+  it "is not given back an older version that a write found there, from before the feature was renamed" do
+    store
+    renamed = feature("ling", 3).merge("key" => "lingling kwong")
+    repository.notify("features", [renamed, orm], "polling")
+    seed([feature("ling", 2), orm])
+    repair = break_writes
+    repository.notify("feature", tofu, "polling")
+    repair.call
+    empty.call
+    repository.notify("feature", feature("orm", 2), "polling")
+    expect(stored).to contain_exactly(renamed, feature("orm", 2), tofu)
+  end
+
   # feature-store.yaml redis_store.attach.on_error.never_filled and first_write_given_up
   it "is given a lock that could not be written by the next refresh, though its version is the same" do
     store

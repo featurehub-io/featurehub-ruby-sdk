@@ -443,7 +443,11 @@ module FeatureHub
         [made, false]
       rescue StandardError
         # it had been replaced, but by nothing that anyone is making
-        nothing_made if @edge_lock.synchronize { @edge_service.nil? && [nil, Thread.current].include?(@edge_maker) }
+        unmade = @edge_lock.synchronize do
+          newest_connection if @edge_service.nil? && [nil, Thread.current].include?(@edge_maker)
+        end
+        # another can have been begun since, which this leaves alone
+        nothing_made(unmade) if unmade
         raise
       ensure
         @edge_lock.synchronize do
@@ -453,8 +457,12 @@ module FeatureHub
       end
 
       # What happened to the last connection still applies
-      def nothing_made
-        @repository.connection_not_made if @repository.respond_to?(:connection_not_made)
+      def nothing_made(*connection)
+        @repository.connection_not_made(*connection) if @repository.respond_to?(:connection_not_made)
+      end
+
+      def newest_connection
+        @repository.newest_connection if @repository.respond_to?(:newest_connection)
       end
 
       # Returns whether it is still wanted, and which of the repository's connections it is. They are one step, or the
@@ -482,15 +490,15 @@ module FeatureHub
       def create_edge_service(connection)
         return create_null_provider(@repository, @api_keys, @edge_url, @logger) if @read_only
 
-        edge_service = while_making(connection) do
-          @edge_service_provider.call(@repository, @api_keys, @edge_url, @logger)
-        end
-        raise ArgumentError, "the edge service provider returned nothing" if edge_service.nil?
+        while_making(connection) do
+          edge_service = @edge_service_provider.call(@repository, @api_keys, @edge_url, @logger)
+          raise ArgumentError, "the edge service provider returned nothing" if edge_service.nil?
 
-        # nor need its own edge service be one of these
-        edge_service.connected(connection) if edge_service.respond_to?(:connected)
-        carry_on(edge_service, connection) if edge_service.respond_to?(:carry_on)
-        edge_service
+          # nor need its own edge service be one of these
+          edge_service.connected(connection) if edge_service.respond_to?(:connected)
+          carry_on(edge_service, connection) if edge_service.respond_to?(:carry_on)
+          edge_service
+        end
       rescue StandardError
         @repository.connection_not_made(connection) if @repository.respond_to?(:connection_not_made)
         raise

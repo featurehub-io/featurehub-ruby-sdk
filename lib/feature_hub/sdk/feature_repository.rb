@@ -127,9 +127,11 @@ module FeatureHub
         true
       end
 
+      # A block says whether it is still wanted. That and the change are one step, or an older change that was held up
+      # could undo a newer one.
       def context_changed(header)
         @update_lock.synchronize do
-          next if current_context?(header)
+          next if current_context?(header) || (block_given? && !yield)
 
           # if it changes back, its features have to be fetched again, but not only because there is a new connection
           unless header.to_s == @last_context
@@ -281,13 +283,19 @@ module FeatureHub
         @update_lock.synchronize { @making.fetch(Thread.current, @connection) }
       end
 
+      # Which connection is the newest, whichever thread asks
+      def newest_connection
+        @update_lock.synchronize { @connection }
+      end
+
       # Runs the block, which makes the connection. What this thread creates in it is that connection's, even if another
       # thread has made a newer one by then.
       def while_making(connection)
-        @update_lock.synchronize { @making[Thread.current] = connection }
+        # a provider can have the config make another connection, and then go on with its own
+        outer = @update_lock.synchronize { @making[Thread.current].tap { @making[Thread.current] = connection } }
         yield
       ensure
-        @update_lock.synchronize { @making.delete(Thread.current) }
+        @update_lock.synchronize { outer ? @making[Thread.current] = outer : @making.delete(Thread.current) }
       end
 
       # Runs the block, during which there can be no other connection, if this is the current one

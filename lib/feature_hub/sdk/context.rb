@@ -320,15 +320,16 @@ module FeatureHub
         # it was given this context as it was made
         return if !knows_context && @repo.respond_to?(:answered?) && @repo.answered?(new_header)
 
+        wanted = -> { @one_user.nil? || @one_user.header == new_header }
         # first, so that nothing for the last context can make it ready again
-        @repo.context_changed(new_header) if @repo.respond_to?(:context_changed)
+        @repo.context_changed(new_header, &wanted) if @repo.respond_to?(:context_changed)
         # an application's own can have changed it again
         return if superseded?(new_header)
 
         # the SDK's own does this as the context changes: here, it could undo the arrival of the new features
         @repo.not_ready! unless current || @repo.respond_to?(:change_of)
         # if it is the current one, this waits for its features, or asks again if they could not be fetched
-        edge.context_change(new_header)
+        edge.context_change(new_header, &wanted)
       rescue StandardError
         # it is told again when this is next built, though the context is the same
         @told = nil

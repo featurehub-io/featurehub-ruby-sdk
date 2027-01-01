@@ -196,7 +196,7 @@ store.
 - fix: with an interval of 0, `config.init` did nothing if the first request had failed. In every polling mode it now asks
 again, and so does building a context with no attributes with a server-evaluated key.
 - fix: when a connection listener changed the user's attributes while they were already being changed, the older ones could
-be asked for after the newer ones.
+be asked for after the newer ones. The same could happen when two threads changed them at the same moment.
 - fix: a store's copy of a feature from before it was renamed could take the feature's place, or remove another feature, if
 its version was lower.
 - features from any source whose name ends in `-store` are treated as a store's, and not as FeatureHub's. If you wrote a

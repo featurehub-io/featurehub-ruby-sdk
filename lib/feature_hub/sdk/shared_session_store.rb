@@ -495,8 +495,9 @@ module FeatureHub
       def base_when_empty
         # another process can have stored newer versions than this one has had, or older ones
         if @found && @known_features
-          known = ids_and_features(@known_features)
-          return with_given_up(@found.map { |feature| newest(feature, known[feature["id"]]) })
+          found = ids_of(@found)
+          known = @known_features.select { |feature| found.include?(feature["id"]) }
+          return with_given_up(merge_features(@found, known))
         end
 
         @known_features || @last_features

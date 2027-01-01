@@ -83,18 +83,19 @@ module FeatureHub
 
       # Waits for the context's features, or those of a newer one if it changes again meanwhile. It returns sooner if
       # the request fails, this is closed, or it has waited as long as a request may take; features that arrive after
-      # that limit are still used.
-      def context_change(new_header)
+      # that limit are still used. A block says whether the context is still wanted: if not, it waits for the newer
+      # one's.
+      def context_change(new_header, &wanted)
         started = now
         given = @task_lock.synchronize { @given += 1 }
         # It is held while a repository is given features. An application's own can be waiting for the caller meanwhile.
         unless enter_context_lock(started)
           @logger&.warn("featurehub: the repository is still being given features, so the context is built later")
-          return Thread.new { change_later(new_header, given) }
+          return Thread.new { change_later(new_header, given, &wanted) }
         end
 
         begin
-          changed = use_context(new_header)
+          changed = use_context(new_header, &wanted)
         ensure
           @context_lock.exit
         end
@@ -152,10 +153,10 @@ module FeatureHub
       end
 
       # Whoever built it no longer waits. There can have been a later one by now, or another connection, which has it.
-      def change_later(header, given)
+      def change_later(header, given, &wanted)
         closed = @cancel
         changed = @context_lock.synchronize do
-          while_connected { given == @given ? use_context(header) : nil }
+          while_connected { given == @given ? use_context(header, &wanted) : nil }
         end
         return if changed.nil?
 
@@ -229,6 +230,9 @@ module FeatureHub
       # Returns whether it is a different context
       def use_context(new_header)
         @context_lock.synchronize do
+          # in one step with the change, as an older one can have been held up
+          return false if block_given? && !yield
+
           # together, so that they always agree on which is the current one
           @repository.context_changed(new_header) if @repository.respond_to?(:context_changed)
           # the repository may have been told of a change, and of a change back, that this was not

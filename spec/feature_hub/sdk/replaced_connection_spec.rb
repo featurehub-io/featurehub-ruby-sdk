@@ -888,6 +888,110 @@ RSpec.describe "a connection that replaces one that has stopped for good" do
     end
   end
 
+  def fake_service(repository)
+    instance_double(FeatureHub::Sdk::EdgeService, repository: repository, poll: true, close: nil).as_null_object
+  end
+
+  it "is not undone by an older one that could not be made, if it begins as that is being cleaned up" do
+    config.use_polling_edge_service(30)
+    status[:is] = 403
+    context.build
+    repository = config.repository
+    given = Queue.new
+    leave = Queue.new
+    newer = lambda do |repo, *|
+      feature = { "id" => "1", "key" => "shop", "version" => 9, "type" => "STRING", "value" => "tofu" }
+      repo.notify("features", [feature], "own")
+      given << true
+      leave.pop(timeout: 3)
+      fake_service(repo)
+    end
+    config.edge_service_provider(lambda do |*|
+      config.edge_service_provider(newer)
+      raise IOError, "no char-siu"
+    end)
+    calls = 0
+    making = nil
+    allow(repository).to receive(:connection_not_made).and_wrap_original do |original, *args, **options|
+      # the first is for the connection itself, which has been replaced
+      if (calls += 1) == 2
+        making = Thread.new { config.get_or_create_edge_service }
+        given.pop(timeout: 3)
+      end
+      original.call(*args, **options)
+    end
+    expect { config.get_or_create_edge_service }.to raise_error(IOError)
+    leave << true
+    expect(making.join(3)).to eq(making)
+    expect([calls, flags, repository.ready?]).to eq([2, [false, false], true])
+  ensure
+    leave << true
+  end
+
+  it "is not changed by what the older one reports, if the older one's provider made the newest in its own thread" do
+    receivers = []
+    others = ->(repo, *) { fake_service(repo) }
+    config.edge_service_provider(lambda do |repo, *|
+      config.edge_service_provider(others)
+      Thread.new { config.get_or_create_edge_service }.join(3)
+      config.force_new_edge_service
+      receivers << repo.receiver_for("")
+      fake_service(repo)
+    end)
+    config.get_or_create_edge_service
+    receivers.each(&:mark_environment_stale)
+    expect([receivers.map(&:current?), config.environment_stale?]).to eq([[false], false])
+  end
+
+  # as an application's own repository or edge service can be called at any moment
+  def changed_by_another_thread_before(target, method)
+    done = false
+    allow(target).to receive(method).and_wrap_original do |original, *args, **options, &block|
+      if args.first == "plan=paid" && !done
+        done = true
+        Thread.new { config.new_context.attribute_value("plan", "gold").build }.join(3)
+      end
+      original.call(*args, **options, &block)
+    end
+  end
+
+  %i[use_polling_edge_service use_passive_polling_edge_service].product(%i[repository edge]).each do |mode, held_up|
+    it "keeps the newest plan if the older one's change is held up before the #{held_up} is told, with #{mode}" do
+      config.public_send(mode, 30)
+      context.build
+      service = config.get_or_create_edge_service
+      target, method = { repository: [config.repository, :context_changed], edge: [service, :context_change] }[held_up]
+      changed_by_another_thread_before(target, method)
+      context.attribute_value("plan", "paid").build
+      expect([config.repository, service].map { |told| told.current_context?("plan=gold") }).to eq([true, true])
+      expect([config.repository.ready?, sent.last, sent.count("plan=gold")]).to eq([true, "plan=gold", 1])
+      expect(context.attribute_value("plan", "gold").build.string("shop")).to eq("ling plan=gold")
+    end
+  end
+
+  it "is not given features by an older one that is told the user's plan after that has been replaced" do
+    config.use_polling_edge_service(30)
+    context.build
+    give = lambda do |service, header, value|
+      feature = { "id" => "1", "key" => "shop", "version" => 9, "type" => "STRING", "value" => value }
+      service.repository.receiver_for(header).notify("features", [feature], "own")
+    end
+    own = Class.new(FeatureHub::Sdk::EdgeService) do
+      attr_accessor :gives
+
+      define_method(:carry_on) { |header| give.call(self, header, gives) }
+    end
+    make = ->(value) { ->(*args) { own.new(*args).tap { |service| service.gives = value } } }
+    older = make.call("tofu")
+    config.edge_service_provider(lambda do |*args|
+      config.edge_service_provider(make.call("char-siu"))
+      Thread.new { config.get_or_create_edge_service }.join(3)
+      older.call(*args)
+    end)
+    config.get_or_create_edge_service
+    expect(config.repository.value("shop")).to eq("char-siu")
+  end
+
   # as the README describes
   it "uses the features of the application's own edge service, without the user's context being built again" do
     own = Class.new(FeatureHub::Sdk::EdgeService) do

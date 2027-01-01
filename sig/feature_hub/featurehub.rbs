@@ -224,7 +224,7 @@ module FeatureHub
 
       def loaded_for?: (String header) -> bool
 
-      def context_changed: (String header) -> void
+      def context_changed: (String header) ?{ () -> bool } -> void
 
       def connection_failed?: -> bool
 
@@ -258,6 +258,8 @@ module FeatureHub
       attr_reader load_count: Integer
 
       def connection: -> Integer
+
+      def newest_connection: -> Integer
 
       def while_making: [T] (Integer connection) { () -> T } -> T
 
