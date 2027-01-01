@@ -88,12 +88,16 @@ now stays deleted, and the next write removes it.
 - fix: a damaged set of stored features, such as `[{}]`, removed every feature. It is now ignored until it is repaired, or
 FeatureHub's features are written over it. If only some entries are damaged, the others are used.
 - fix: if Redis or Memcache could not be reached at the start, features that had been removed from FeatureHub stayed there.
-- fix: a stored copy of a feature could undo a change of its key or type.
+- fix: a stored copy of a feature could undo a change of its key, type, lock, value or rollout strategies, if it had the
+same version as FeatureHub's.
 - fix: a change that could not be written to the store could be lost, or a removed feature could come back, when
 FeatureHub next sent every feature.
 - fix: if every feature that FeatureHub sent first could not be written to the store, the next refresh replaced them with
-the stored ones, and features that FeatureHub had removed stayed in the store. Each refresh now tries to write them again.
-- fix: a single feature that arrived before FeatureHub had sent every feature could be stored with an older version.
+the stored ones, and features that FeatureHub had removed stayed in the store. If they arrived before
+the store was first read, or nothing has ever been stored, each refresh now tries to write them again. Otherwise the
+next update from FeatureHub does.
+- fix: a single feature that arrived before FeatureHub had sent every feature could be stored with an older version, or be
+replaced by a stored copy of the same version if it arrived before the store was created.
 - fix: a feature whose version is not a number made the whole update fail. It is now skipped, like one without a version.
 - fix: a process whose first update was a single feature could wait for `refresh_timeout` to load the stored features.
 - fix: a single feature that arrived while the store was empty was lost when another process stored every feature.
@@ -101,6 +105,8 @@ the stored ones, and features that FeatureHub had removed stayed in the store. E
 - fix: a feature that was renamed in FeatureHub stayed in the store under its old key until it changed again. The next
 change of any feature now stores the new key, or type if that was changed. The rename alone is not a reason to write, as
 it does not change the version.
+- fix: if the store was emptied, a feature that FeatureHub had sent again with only its lock changed, say, was written as it
+was before.
 - fix: if the store was emptied, a feature that another process had stored with a new key was written with its old one.
 
 Rollout strategies are now evaluated by the same rules as FeatureHub Edge (rollout strategies 2.0.0):
@@ -167,6 +173,7 @@ another request, and one that changes the context during a timed poll no longer 
 - fix: with passive polling, a repository of your own that read a feature while it was given features could cause requests
 until Ruby ran out of stack. One that waited for another thread to build the context stopped polling for good. That thread
 now waits for no longer than the request timeout, and the context is built once the repository has the features.
+- an Edge URL whose host name has a `%` in it is refused as not valid, as it is most likely a mistyped password.
 - fix: polling could keep the features of the previous context, or keep a response it could not read, as it sent their
 ETag again.
 - every 4xx response now stops polling or streaming for good, where only 400 and 404 stopped polling, and the next
@@ -183,6 +190,25 @@ failed. They now share the one request, and building the context again makes ano
 arrived, and for good if the request failed. They are now not set until then, so your defaults apply. Use a config and a
 context for one user only: for another user, close the config and create a new one.
 - fix: a stream closed while connecting, or waiting to retry, could stay open.
+- a connection listener can wait for another thread that makes a new connection, changes the context or reads a feature.
+Nothing in the SDK waits for a listener to finish. One of your raw update listeners no longer holds up a Redis or Memcache
+store.
+- fix: with an interval of 0, `config.init` did nothing if the first request had failed. In every polling mode it now asks
+again, and so does building a context with no attributes with a server-evaluated key.
+- fix: when a connection listener changed the user's attributes while they were already being changed, the older ones could
+be asked for after the newer ones. The same could happen when two threads changed them at the same moment.
+- fix: a store's copy of a feature from before it was renamed could take the feature's place, or remove another feature, if
+its version was lower.
+- features from any source whose name ends in `-store` are treated as a store's, and not as FeatureHub's. If you wrote a
+store of your own, name its source that way.
+- fix: when two threads replaced the connection at the same moment, the updates of the one in use could be ignored.
+- what an edge service of your own reports while it is being made is ignored if it has been replaced by then. This needs
+`repository.receiver_for`, as `repository.notify` cannot tell which connection called it.
+- a logger must not wait for another thread that uses the SDK. See "Your logger" in the README.
+- an edge service provider of your own that returns `nil` raises an `ArgumentError` that says so. `init` used to raise a
+`NoMethodError`.
+- fix: an edge service of your own that raised an error when it was given a context was not given it again until the
+context changed.
 - fix: an Edge URL that ended with more than one slash was not found.
 - fix: streaming ignored FeatureHub saying that an environment is stale, or that the connection has failed.
 - fix: a feature that did not say whether it was locked was treated as missing. A feature without a version or type is

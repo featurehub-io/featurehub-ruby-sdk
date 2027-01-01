@@ -147,6 +147,8 @@ config.extra_headers = { "X-Gateway-Key" => ENV.fetch("GATEWAY_KEY") }
 
 To get features some other way, give the config something that creates a subclass of `FeatureHub::Sdk::EdgeService`. It overrides `poll` and `close`, and gives what it receives to `repository.notify`.
 
+`repository.notify` cannot tell which connection called it. If yours has been replaced, whatever it still gives to `notify` is taken to be the new one's, so stop calling it once `close` has been called. If one can be replaced while it is still being made, by another thread that calls `force_new_edge_service`, say, use a receiver there too, as below, with `""` as the header for a client-evaluated key. A receiver ignores everything once its connection has been replaced.
+
 With a server-evaluated key it also overrides `context_change(header)`, which is called when a context is built. **Use `repository.receiver_for(header)` there, not `repository.notify`**, with a new receiver for each request or connection. A receiver ignores everything once the user's attributes have changed, so features that arrive late are never taken for those of the new ones:
 
 ```ruby
@@ -160,7 +162,7 @@ end
 config.edge_service_provider(->(*args) { MyEdgeService.new(*args) })
 ```
 
-If you call `force_new_edge_service`, the new one is given the header of the context that was built last through `carry_on(header)`. Keep it, and send it with the first request.
+If you call `force_new_edge_service`, the new one is given the header of the context that was built last through `carry_on(header)`. Keep it, and send it with the first request. Your code can return the same object again if it can start again after `close`, but only if `close` waits for anything it is still receiving: whatever arrives later is taken to be the new connection's. No other thread may connect until that `close` has returned, either, by calling `config.init` or `new_context`, say. If you cannot be sure of both, return a new object each time. The SDK's own edge services cannot, so create a new one of those each time.
 
 ### 3. Check readiness and request feature state
 
@@ -388,6 +390,8 @@ It needs a client-evaluated API key. Server-evaluated features belong to one con
 
 Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
 
+**Create the store before you connect to FeatureHub**, which is before `config.init` and before the first context is built. One that is created later still attaches, but it may have missed what FeatureHub has already sent, such as a feature's new key.
+
 ```ruby
 # Requires the 'redis' gem: gem 'redis', '~> 5'
 store = FeatureHub::Sdk::RedisSessionStore.new(
@@ -438,6 +442,8 @@ It needs a client-evaluated API key. Server-evaluated features belong to one con
 
 Pass a `FeatureHubConfig` as the second argument. The store registers itself as a raw update listener, so you do not need to.
 
+**Create the store before you connect to FeatureHub**, which is before `config.init` and before the first context is built. One that is created later still attaches, but it may have missed what FeatureHub has already sent, such as a feature's new key.
+
 ```ruby
 # Requires the 'dalli' gem, version 4 or 5: gem 'dalli', '~> 5'
 store = FeatureHub::Sdk::MemcacheSessionStore.new(
@@ -469,6 +475,10 @@ The features are one item, `{prefix}_{environment_id}_features`: an uncompressed
 
 - Memcache limits an item to 1 MB by default. If your features are larger, the store logs an error and does not write them. To raise the limit, set both memcached's `-I` option and Dalli's `value_max_bytes`.
 - In a web server that forks, create the store in the post-fork hook: a refresh timer started before the fork does not run in the workers.
+
+## Your logger
+
+A logger that you give the SDK is called while the SDK is in the middle of things, so it must not wait for another thread that uses the SDK: both could wait for ever. Writing to a file, to standard output or to a queue is fine.
 
 ## Read-only mode
 
@@ -514,7 +524,9 @@ end
 config.register_raw_update_listener(MyAuditListener.new)
 ```
 
-Callbacks are dispatched asynchronously via `Concurrent::Future`. The `source` parameter will be `"streaming"`, `"polling"`, `"local-yaml"`, `"redis-store"`, `"memcache-store"`, or `"unknown"`.
+Callbacks are dispatched asynchronously via `Concurrent::Future`, one at a time. One that takes long holds up your other listeners, but not a `RedisSessionStore` or `MemcacheSessionStore`. The `source` parameter will be `"streaming"`, `"polling"`, `"local-yaml"`, `"redis-store"`, `"memcache-store"`, or `"unknown"`.
+
+**A store of your own:** if you write one that gives features to `repository.notify`, end the name of its source with `-store`, such as `"my-cache-store"`. Features from any other source, except `"local-yaml"`, are taken to be what FeatureHub sent, so they could remove features that it did send, and would be written to your Redis or Memcache store.
 
 All listeners are closed automatically when `config.close` or `repository.close` is called.
 
@@ -616,7 +628,7 @@ config.add_connection_listener do |event| # :connection_failed or :environment_s
 end
 ```
 
-A listener is called once for each, or at once if it has already happened. `config.force_new_edge_service.poll` starts again with a new connection.
+A listener is called once for each, or at once if it has already happened, but not if there is a new connection by then. `config.force_new_edge_service.poll` starts again with a new connection.
 
 ## Examples
 

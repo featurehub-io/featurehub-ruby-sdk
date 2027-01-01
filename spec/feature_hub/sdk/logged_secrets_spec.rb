@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
+require "dalli"
 require "logger"
+require "redis"
 require "stringio"
 require "tmpdir"
 require_relative "../../support/environment"
@@ -53,6 +55,35 @@ RSpec.describe "what is logged" do
       expect([output.string, *errors].join).not_to match(secret)
       # the name before the : is not a scheme
       expect([output.string, *errors].join).not_to include("fwend")
+    end
+
+    # featurehub-protocol.yaml featurehub_edge.request_url.host_name_escapes
+    it "looks up nothing with #{mode}, if its host name has an escape" do
+      sockets = { Socket => %i[getaddrinfo tcp], TCPSocket => %i[open new], Addrinfo => %i[getaddrinfo] }
+      sockets.each { |type, names| names.each { |name| allow(type).to receive(name).and_raise("Fwend") } }
+      %w[http://Always%40omu.co/ http://always%2Fx https://always%C3%A9/ http://always%25x/ //always%25x/
+         http:/always%25x/ http:///always%61x/ https:///ling@always%C3%A9 http:/\\always%61x/ http:\\/always%61x/
+         \\\\always%61x/ http:///\\//always%61x/ http:always%61x/ http://\\/always%61x/].each do |url|
+        expect do
+          config = FeatureHub::Sdk::FeatureHubConfig.new(url, ["omuco/isaan/ling*orm"])
+          config.public_send(mode, *(30 unless mode == :use_streaming_edge_service))
+          config.init
+        end.to raise_error(URI::InvalidURIError)
+      end
+      sockets.each { |type, names| names.each { |name| expect(type).not_to have_received(name) } }
+    end
+
+    it "says only that the URL is not valid with #{mode}, if its host name has an escape" do
+      starts = ["http://", "http://fwend:x@", "//", ""]
+      %w[%40omu.co/ %2Fx %25x/ %C3%A9/?token=wonder].product(starts).each do |rest, start|
+        use("#{start}Always#{rest}", mode) { |config| config.feature_updater.update("tofu", lock: true) }
+      rescue StandardError => e
+        expect(e).to be_a(URI::InvalidURIError) unless start.empty?
+        expect(e.full_message(highlight: false) + e.inspect).not_to match(/#{secret}|fwend/i)
+      else
+        expect(start).to eq("")
+      end
+      expect(output.string).not_to match(/#{secret}|fwend|streaming from|polling http/i)
     end
 
     it "has only the server with #{mode}, if a password has a / in it" do
@@ -209,6 +240,20 @@ RSpec.describe "what is logged" do
     end
   end
 
+  it "has nothing after a quote in a URL in an application's own error" do
+    {
+      "no https://omu.co/?name=O'Reilly&token=always today" => "no https://omu.co today",
+      "'https://omu.co/?name=O'Reilly&token=always', sorry" => "'https://omu.co', sorry",
+      "\"https://omu.co/uni?a=x\".y&token=always\"" => "\"https://omu.co\"",
+      "?name=O'Reilly&token=always today" => " today",
+      "https://O'Reilly:always@omu.co/" => "https://omu.co",
+      "https://O'Reilly:al/ways@omu.co/" => "https://",
+      "//ling'x/always'y" => "a URL",
+      "at O'Reilly:al'ways@omu.co" => "at omu.co",
+      "<https://omu.co/uni>" => "<https://omu.co>"
+    }.each { |message, text| expect(FeatureHub::Sdk::EdgeUrl.error_text(StandardError.new(message))).to eq(text) }
+  end
+
   # Dalli's default logger writes to standard output
   it "is all that is written of a Memcache client's problems, unless the application has given Dalli a logger" do
     given = Dalli.instance_variable_get(:@logger)
@@ -279,10 +324,11 @@ RSpec.describe "what is logged" do
         config.use_streaming_edge_service
         # if the first attempt cannot connect, the next is soon
         with_env("FEATUREHUB_SSE_INITIAL_RETRY_DELAY" => "50ms") { config.init }
-        500.times { output.string.match?(/stream.*(503|ContentType)/i) ? break : sleep(0.02) }
+        # not only 503, which the port can have in it
+        500.times { output.string.match?(/status 503|ContentType/) ? break : sleep(0.02) }
         config.close
       end.not_to RSpec::Matchers::BuiltIn::Output.new(nil).to_stdout # output is the log
-      expect(output.string).to match(status == 503 ? /503/ : /HTTPContentTypeError/)
+      expect(output.string).to match(status == 503 ? /status 503/ : /HTTPContentTypeError/)
       expect(output.string).not_to match(secret)
     ensure
       edge.close

@@ -27,11 +27,19 @@ RSpec.describe "the URL of a request to FeatureHub" do
     streamed = targets.pop(timeout: 3)
     config.use_polling_edge_service(30)
     config.force_new_edge_service.poll
-    polled = targets.pop(timeout: 3)
+    polled = target_after(streamed)
     config.feature_updater.update("shop", lock: true)
-    [streamed, polled, targets.pop(timeout: 3)]
+    [streamed, polled, target_after(streamed)]
   ensure
     config.close
+  end
+
+  # The stream can have connected again before it was closed
+  def target_after(streamed)
+    loop do
+      target = targets.pop(timeout: 3) || raise("there was no request")
+      return target unless target == streamed
+    end
   end
 
   ["", "/", "/?"].each do |ending|

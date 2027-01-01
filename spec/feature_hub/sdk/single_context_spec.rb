@@ -35,6 +35,50 @@ RSpec.describe "the features of a server-evaluated context" do
     raise "it did not happen"
   end
 
+  # A queue that is given something whenever a thread is about to ask whether the features are stale, or is asking
+  def watch_reads(service)
+    Queue.new.tap do |asking|
+      service.define_singleton_method(:refresh_if_stale) do
+        asking << true
+        super()
+      end
+      service.define_singleton_method(:enter_request_lock) do
+        asking << true
+        super()
+      end
+    end
+  end
+
+  # conformance: passive-read-as-a-request-ends
+  [0, 30].each do |interval|
+    it "are fetched once for each plan while flags are read without a pause, polling passively every #{interval}s" do
+      config.use_passive_polling_edge_service(interval)
+      own = config.new_context
+      asking = watch_reads(config.get_or_create_edge_service)
+      # each request ends while a flag is being read
+      answer[:gate] = Class.new { define_method(:pop) { asking.pop } }.new
+      reading = true
+      reads = Array.new(8, 0)
+      # a moment's rest, or they leave no time for the requests
+      readers = Array.new(8) do |i|
+        Thread.new { [own.string("shop"), reads[i] += 1, sleep(0.0002)] while reading }
+      end
+      %w[free paid free paid].each do |plan|
+        asking.clear
+        own.attribute_value("plan", plan).build
+        before = reads.dup
+        # each has read a flag from start to end since
+        wait_until { reads.zip(before).all? { |now, was| now > was + 1 } }
+      end
+      reading = false
+      readers.each(&:join)
+      expect(edge.requests.map { |request| request.headers["x-featurehub"] })
+        .to eq(%w[plan=free plan=paid plan=free plan=paid])
+    ensure
+      reading = false
+    end
+  end
+
   # conformance: already-running, for an SDK used directly
   describe "with passive polling, once the interval has passed" do
     before do

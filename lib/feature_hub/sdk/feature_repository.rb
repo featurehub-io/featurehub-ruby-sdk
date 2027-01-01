@@ -7,14 +7,16 @@ module FeatureHub
   module Sdk
     # the core implementation of a feature repository
     class FeatureHubRepository < InternalFeatureRepository
-      # Updates from any other source are FeatureHub's
+      # A local file's
       YAML_SOURCES = %w[local-yaml local-yaml-store].freeze
-      STORE_SOURCES = (%w[redis-store memcache-store] + YAML_SOURCES).freeze
 
       # load_count changes whenever the features held are replaced by those of another context
       attr_reader :features, :load_count
-      # changes with each new connection
-      attr_reader :connection
+
+      # Whether features from this source are a store's, an application's own included, and not FeatureHub's
+      def self.store?(source)
+        source.to_s.end_with?("-store") || YAML_SOURCES.include?(source.to_s)
+      end
 
       # Edge always sends a version and a type, and a feature is of no use without them
       def self.feature?(feature)
@@ -31,6 +33,8 @@ module FeatureHub
         @update_lock = Monitor.new
         @revision = 0
         @feature_hub_set = false
+        # what FeatureHub has sent alone while it has not sent a full set, by id
+        @sent_alone = {}
         # whether they come from a shared store alone, in read-only mode
         @store_is_source = false
         @deliveries = 0
@@ -51,9 +55,21 @@ module FeatureHub
         # whether there has been a full set, and whether FeatureHub has sent one since the context last changed
         @full_set = false
         @feature_hub_current = false
+        # the connection, and the change of context, that FeatureHub's last full set was for
+        @answered = nil
         @logger = logger
         @connection_listeners = []
         @connection_events = []
+        # which connection the events are of, and how many there have been, whether or not they could be made
+        @round = @rounds = 0
+        # what to go back to if the new connection cannot be made, and what listeners were not told as it was being made
+        @last_events = nil
+        @was_ready = false
+        # the threads that are calling a connection listener
+        @telling = []
+        # the connection that each thread is making
+        @making = {}
+        @untold = []
       end
 
       def apply(strategies, key, feature_id, context)
@@ -84,7 +100,7 @@ module FeatureHub
 
       # Used by ContextReceiver. Deciding whether the context is the current one and applying the update are one step.
       def notify_for(header, status, data, source, change: @change, connection: @connection) # rubocop:disable Metrics/ParameterLists
-        listeners = nil
+        telling = nil
         @update_lock.synchronize do
           return false unless current_context?(header) && change == @change && connection == @connection
 
@@ -94,26 +110,28 @@ module FeatureHub
           else
             apply_update(status, data, source)
           end
-          listeners = record_event(:connection_failed) if %w[failed failure].include?(status.to_s)
+          telling = record_event(:connection_failed) if %w[failed failure].include?(status.to_s)
         end
-        tell_all(listeners, :connection_failed)
+        telling&.call
         true
       end
 
       # Used by ContextReceiver
-      def mark_environment_stale_for(header, change: @change)
-        listeners = @update_lock.synchronize do
-          return false unless current_context?(header) && change == @change
+      def mark_environment_stale_for(header, change: @change, connection: @connection)
+        telling = @update_lock.synchronize do
+          return false unless current_context?(header) && change == @change && connection == @connection
 
           record_event(:environment_stale)
         end
-        tell_all(listeners, :environment_stale)
+        telling&.call
         true
       end
 
+      # A block says whether it is still wanted. That and the change are one step, or an older change that was held up
+      # could undo a newer one.
       def context_changed(header)
         @update_lock.synchronize do
-          next if current_context?(header)
+          next if current_context?(header) || (block_given? && !yield)
 
           # if it changes back, its features have to be fetched again, but not only because there is a new connection
           unless header.to_s == @last_context
@@ -131,6 +149,14 @@ module FeatureHub
       # Which change of context this header came with, if it is the current one's; otherwise nil
       def change_of(header)
         @update_lock.synchronize { @change if current_context?(header) }
+      end
+
+      # Whether there is nothing more to ask this connection for this context: FeatureHub's features have arrived for
+      # it, or there will be no more. A store's are not FeatureHub's answer.
+      def answered?(header)
+        @update_lock.synchronize do
+          current_context?(header) && (@answered == [@connection, @change] || !@connection_events.empty?)
+        end
       end
 
       def current_context?(header)
@@ -152,16 +178,18 @@ module FeatureHub
       end
 
       # Called by a connection when there will be no more updates from it, with :connection_failed or
-      # :environment_stale. One that has been replaced says nothing about the new one.
+      # :environment_stale. One that has been replaced says nothing about the new one. The block is run once that is
+      # known, and before the listeners are told.
       def connection_ended(connection, event)
-        listeners = @update_lock.synchronize do
+        telling = @update_lock.synchronize do
           return unless connection == @connection
 
           @ready = false if event == :connection_failed
           record_event(event)
         end
-        warn_stale if listeners && event == :environment_stale
-        tell_all(listeners, event)
+        warn_stale if telling && event == :environment_stale
+        yield if block_given?
+        telling&.call
       end
 
       # Calls the listener with :connection_failed or :environment_stale when either happens, once for each connection,
@@ -170,23 +198,71 @@ module FeatureHub
         listener ||= block
         raise ArgumentError, "a listener or a block is needed" unless listener.respond_to?(:call)
 
-        past = @update_lock.synchronize do
+        past, round = @update_lock.synchronize do
           @connection_listeners += [listener]
-          @connection_events
+          if @last_events
+            events, last_round = @last_events
+            @untold += events.sort.map { |event| [listener, event, last_round] }
+          end
+          [@connection_events, @round]
         end
         # a failure first, if there has been both
-        past.sort.each { |event| tell(listener, event) }
+        past.sort.each { |event| tell(listener, event, round) }
         listener
       end
 
-      # Called when there is a new connection, as what happened to the last one no longer applies
+      # Called when there is a new connection, as what happened to the last one no longer applies. Returns which it is.
       def new_connection
         @update_lock.synchronize do
           @connection += 1
           @change += 1
+          # if the last one is still being made, and nothing has happened to it, what matters is the one before it
+          unless @last_events && @connection_events.empty?
+            @last_events = [@connection_events, @round]
+            @was_ready = @ready
+            @untold = []
+          end
           @connection_events = []
+          @round = @rounds += 1
           @current_context = ""
+          @connection
         end
+      end
+
+      # Called when a connection is to be replaced while it is still being made, if it is. Nothing more is accepted from
+      # it, and listeners who have not been told what happened to it are told only if the next one cannot be made.
+      def connection_superseded
+        @update_lock.synchronize { new_connection if @last_events }
+      end
+
+      # Called once the new connection is in use, so what happened to the last one is forgotten. If there is another by
+      # now, nothing changes.
+      def connection_made(connection)
+        @update_lock.synchronize do
+          next unless connection == @connection
+
+          @last_events = nil
+          @untold = []
+        end
+      end
+
+      # Called if the new connection could not be made, or is not to be used, so what happened to the last one still
+      # applies. If there is another by now, nothing changes.
+      def connection_not_made(connection = @connection, detach: false)
+        untold = @update_lock.synchronize do
+          next [] if connection && connection != @connection
+
+          connection_detached if detach
+          # it was given up before it was begun
+          next [] unless @last_events
+
+          @connection_events, @round = @last_events
+          @last_events = nil
+          # nothing will bring any features it gave up to date
+          @ready &&= @was_ready
+          @untold.tap { @untold = [] }
+        end
+        untold.each { |listener, event, round| tell(listener, event, round) }
       end
 
       # Called when a connection is about to be closed. Nothing more is accepted from it, but what it gave is kept.
@@ -195,6 +271,36 @@ module FeatureHub
           @connection += 1
           @change += 1
         end
+      end
+
+      # Whether the thread is calling a connection listener, which can be waiting for another thread
+      def telling?(thread)
+        @telling.include?(thread)
+      end
+
+      # Which connection there is, which changes with each new one, or, to a thread that is making one, that one
+      def connection
+        @update_lock.synchronize { @making.fetch(Thread.current, @connection) }
+      end
+
+      # Which connection is the newest, whichever thread asks
+      def newest_connection
+        @update_lock.synchronize { @connection }
+      end
+
+      # Runs the block, which makes the connection. What this thread creates in it is that connection's, even if another
+      # thread has made a newer one by then.
+      def while_making(connection)
+        # a provider can have the config make another connection, and then go on with its own
+        outer = @update_lock.synchronize { @making[Thread.current].tap { @making[Thread.current] = connection } }
+        yield
+      ensure
+        @update_lock.synchronize { outer ? @making[Thread.current] = outer : @making.delete(Thread.current) }
+      end
+
+      # Runs the block, during which there can be no other connection, if this is the current one
+      def while_connected(connection)
+        @update_lock.synchronize { yield if connection == @connection }
       end
 
       # Runs the block, during which nothing here can change, if this context and connection are the current ones.
@@ -224,7 +330,7 @@ module FeatureHub
         [nil, header].include?(@loaded_for)
       end
 
-      # Identifies what the repository holds, once its raw update listeners have been given all of it; until then, nil
+      # Identifies what the repository holds, once the shared stores have been given all of it; until then, nil
       def settled_revision
         @update_lock.synchronize { @revision if deliveries.zero? }
       end
@@ -232,6 +338,11 @@ module FeatureHub
       # The features held, if FeatureHub has sent a full set of them; otherwise nil
       def feature_hub_features
         @update_lock.synchronize { extract_feature_state if @feature_hub_set }
+      end
+
+      # The single features that FeatureHub has sent, by id, if it has not sent a full set
+      def features_sent_alone
+        @update_lock.synchronize { @feature_hub_set ? {} : @sent_alone.dup }
       end
 
       # Gives the repository a full set that was read while it had this revision. Returns false, having changed nothing,
@@ -305,18 +416,20 @@ module FeatureHub
       # Returns whether this is the first time. The listeners are not called while holding the lock, as they may wait
       # for something that needs it.
       def connection_event(event)
-        listeners = record_event(event)
-        tell_all(listeners, event)
-        !listeners.nil?
+        telling = record_event(event)
+        telling&.call
+        !telling.nil?
       end
 
-      # Returns the listeners to tell, or nil if it has happened already
+      # Returns what tells the listeners, or nil if it has happened already
       def record_event(event)
         @update_lock.synchronize do
           next if @connection_events.include?(event)
 
           @connection_events += [event]
-          @connection_listeners
+          listeners = @connection_listeners
+          round = @round
+          -> { listeners.each { |listener| tell(listener, event, round) } }
         end
       end
 
@@ -324,14 +437,25 @@ module FeatureHub
         @logger&.warn("[featurehubsdk] the environment is stale, so its features will not be updated again")
       end
 
-      def tell_all(listeners, event)
-        listeners&.each { |listener| tell(listener, event) }
-      end
+      # Not once there is a new connection, which an earlier listener can have made, as it is no longer true. If that
+      # one is still being made, it is told only if it cannot be.
+      def tell(listener, event, round)
+        current = @update_lock.synchronize do
+          @untold += [[listener, event, round]] if @last_events&.last == round
+          round == @round
+        end
+        return unless current
 
-      def tell(listener, event)
-        listener.call(event)
+        calling { listener.call(event) }
       rescue StandardError => e
         @logger&.error("[featurehubsdk] a connection listener failed: #{EdgeUrl.error_text(e)}")
+      end
+
+      def calling
+        @update_lock.synchronize { @telling += [Thread.current] }
+        yield
+      ensure
+        @update_lock.synchronize { @telling.delete_at(@telling.index(Thread.current)) }
       end
 
       def apply_update(status, data, source = "unknown", only_source: false)
@@ -354,12 +478,13 @@ module FeatureHub
 
           data = data.select { |feature| valid_feature?(feature, source) }
           # those held are from before a change of context, so nothing about them matters
-          update_features(data, only_source || @awaiting, !STORE_SOURCES.include?(source))
+          update_features(data, only_source || @awaiting, !self.class.store?(source))
           @awaiting = false
           @full_set = true
-          @feature_hub_current ||= !STORE_SOURCES.include?(source)
+          @feature_hub_current ||= !self.class.store?(source)
+          @answered = [@connection, @change] unless self.class.store?(source)
           # another process's features, from a shared store, came from FeatureHub too, but a file's did not
-          @feature_hub_set ||= !STORE_SOURCES.include?(source)
+          @feature_hub_set ||= !self.class.store?(source)
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
           @ready = true
           notify_raw_listeners_async { |l| l.process_updates(data, source) }
@@ -369,7 +494,8 @@ module FeatureHub
 
           # it cannot be mixed with features from before a change of context
           unless @awaiting
-            update_feature(data) unless STORE_SOURCES.include?(source) && out_of_date?(data, held_by_id)
+            update_feature(data) unless self.class.store?(source) && out_of_date?(data, held_by_id)
+            note_sent_alone(data) unless @feature_hub_set || self.class.store?(source)
             @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
             @ready = true
           end
@@ -382,6 +508,12 @@ module FeatureHub
           notify_raw_listeners_async { |l| l.delete_feature(data, source) }
           @logger&.debug("[featurehubsdk] delete from #{source} of #{name_of(data)}")
         end
+      end
+
+      # A late one that is older is not used
+      def note_sent_alone(feature)
+        last = @sent_alone[feature["id"]]
+        @sent_alone[feature["id"]] = feature unless last && last["version"] > feature["version"]
       end
 
       def full_set?(status, data)
@@ -402,6 +534,7 @@ module FeatureHub
         # a late delete of the old feature must not remove one that was made again with its key
         return if feat.nil? || made_again?(feat.feature_state, data)
 
+        @sent_alone.delete(feat.id)
         feat.update_feature_state(nil)
       end
 
@@ -436,7 +569,8 @@ module FeatureHub
         kept = only_source || from_feature_hub ? [] : data.select { |feature| out_of_date?(feature, held) }
         kept_keys = kept.map { |feature| held[feature["id"]]["key"] }
         moved_keys = kept_keys.zip(kept).filter_map { |key, feature| key if key != feature["key"] }
-        data = (data - kept).reject { |feature| moved_keys.include?(feature["key"]) }
+        # what it has under a key that another feature was renamed to is from before that too
+        late, data = (data - kept).partition { |feature| moved_keys.include?(feature["key"]) }
 
         features = one_for_each_key(data, from_feature_hub)
         accepted = only_source || from_feature_hub ? features : accepted_from_store(features, held)
@@ -446,9 +580,9 @@ module FeatureHub
           end
         end
 
-        keys = (kept_keys + data.map { |feature| feature["key"] }).to_set(&:to_sym)
         # a feature stays where it is if the store has it with a key from before it was renamed
-        (features - accepted).each { |feature| keys << held[feature["id"]]["key"].to_sym if held.key?(feature["id"]) }
+        rejected_keys = (late + features - accepted).map { |feature| (held[feature["id"]] || feature)["key"] }
+        keys = (kept_keys + accepted.map { |feature| feature["key"] } + rejected_keys).to_set(&:to_sym)
         @features.to_a.each do |key, holder|
           holder.update_feature_state(nil) if holder.exists? && !keys.include?(key)
         end
@@ -458,8 +592,9 @@ module FeatureHub
       # gives it a new version
       def out_of_date?(feature, held)
         other = held[feature["id"]]
-        @feature_hub_current && !other.nil? && other["version"] == feature["version"] &&
-          %w[key type].any? { |field| other[field] != feature[field] }
+        return false unless @feature_hub_current && other && other["version"] >= feature["version"]
+
+        other["key"] != feature["key"] || (other["version"] == feature["version"] && other["type"] != feature["type"])
       end
 
       # A shared store's features, without those that would undo a rename, or replace a newer feature that has the key
@@ -496,16 +631,20 @@ module FeatureHub
       end
 
       def notify_raw_listeners_async(&block)
-        return if @raw_listeners.empty?
-
-        listeners = @raw_listeners.dup
-        executor = raw_listener_executor
-        @deliveries += 1
-        Concurrent::Future.execute(executor: executor) do
-          listeners.each { |listener| deliver(listener, &block) }
-        ensure
-          @update_lock.synchronize { @deliveries -= 1 }
+        # a listener of the application's can take for ever, which is not to hold up the stores
+        stores, others = @raw_listeners.partition { |listener| listener.is_a?(SharedSessionStore) }
+        store_executor, executor = raw_listener_executors
+        unless stores.empty?
+          @deliveries += 1
+          Concurrent::Future.execute(executor: store_executor) do
+            stores.each { |store| deliver(store, &block) }
+          ensure
+            @update_lock.synchronize { @deliveries -= 1 }
+          end
         end
+        return if others.empty?
+
+        Concurrent::Future.execute(executor: executor) { others.each { |listener| deliver(listener, &block) } }
       end
 
       # One that fails does not keep the update from the others
@@ -515,22 +654,24 @@ module FeatureHub
         @logger&.error("[featurehubsdk] a raw update listener failed: #{EdgeUrl.error_text(e)}")
       end
 
-      # How many updates the raw listeners have still to be given
+      # How many updates the shared stores have still to be given
       def deliveries
-        raw_listener_executor
+        raw_listener_executors
         @deliveries
       end
 
       # Delivers updates one at a time, in the order they arrived: a listener given a deletion before the full set
       # that preceded it would bring the feature back. Replaced after a fork, as the parent's may have been part way
-      # through an update that the child will never finish.
-      def raw_listener_executor
+      # through an update that the child will never finish. The first is for the shared stores.
+      def raw_listener_executors
         if @raw_listener_pid != Process.pid
           @raw_listener_pid = Process.pid
-          @raw_listener_executor = Concurrent::SerializedExecutionDelegator.new(Concurrent.global_io_executor)
+          @raw_listener_executors = Array.new(2) do
+            Concurrent::SerializedExecutionDelegator.new(Concurrent.global_io_executor)
+          end
           @deliveries = 0
         end
-        @raw_listener_executor
+        @raw_listener_executors
       end
 
       # A single update. A feature is its id, so if that is held with another key, it has been renamed.

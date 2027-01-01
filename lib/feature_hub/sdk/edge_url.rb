@@ -14,6 +14,10 @@ module FeatureHub
       # Those whose server can be logged. Of another, what looks like the scheme can be a user's name.
       SCHEMES = %w[http:// https:// redis:// rediss:// memcached://].freeze
 
+      # The rest of a URL, up to a space or the end. A quote can be in a password or a query, so only one that is last,
+      # or has only punctuation after it, is not the URL's.
+      REST = /\S*?(?=(?:["'<>][.,;:!?)\]}"'<>]*)?(?:\s|\z))/
+
       # Gives Faraday a query as it was written. Its own encoders sort the parameters, and one of them keeps only the
       # last of several API keys.
       module AsWritten
@@ -41,9 +45,17 @@ module FeatureHub
       # to send with them, or nil
       def split(url)
         base, query = normalise(url).split("?", 2)
+        # it is most likely a password, and what connects could log it
+        refuse("the FeatureHub Edge URL is not valid", URI::InvalidURIError) if escaped_host?(base)
+
         # it may be given with /features, once, but the server itself can be called features
         base = base.sub(%r{(?<=[^/:])/+features/\z}, "/")
         [base, join(*encode_invalid(query.to_s).split("&").reject { |part| own_parameter?(part) })]
+      end
+
+      # Whether the server's name has a % in it, but for an IPv6 address
+      def escaped_host?(base)
+        base[%r{\A(?:[^:/]*:(?=/))?/*([^/]*)}, 1].sub(/\A.*@/m, "").match?(/\A[^\[].*%|\A%/m)
       end
 
       # The message of an error in the application's own code, such as a listener, without what must not be logged: of a
@@ -52,17 +64,17 @@ module FeatureHub
         return error_kind(error) if error.is_a?(URI::Error) || error.is_a?(JSON::ParserError)
 
         text = ContextHeader.utf8(error.message.to_s).scrub
-        text.gsub(%r{([a-z][a-z0-9+.-]*://)(?:[^\s/?#]*@)?([^\s/?#"'<>]*)([^\s"'<>]*)}i) do
+        text.gsub(%r{([a-z][a-z0-9+.-]*://)(?:[^\s/?#]*@)?([^\s/?#"'<>]*)(#{REST})}i) do
           scheme, server, rest = Regexp.last_match.captures
           next "a URL" unless SCHEMES.include?(scheme.downcase)
 
           server?(server, rest) ? "#{scheme}#{server}" : scheme
         end
             # nor is it known what is first in a URL without a scheme
-            .gsub(%r{(?<![\w:/])//[^\s/"'<>][^\s"'<>]*}, "a URL")
-            .gsub(/\?[^\s"'<>]*=[^\s"'<>]*/, "")
+            .gsub(%r{(?<![\w:/])//[^\s/"'<>]#{REST}}, "a URL")
+            .gsub(/\?[^\s=]*=#{REST}/, "")
             # an address without a scheme
-            .gsub(/[^\s"'<>]*:[^\s"'<>]*@/, "")
+            .gsub(/(?<!\S)(["'<>]*)[^\s:]*:\S*@/, '\1')
       end
 
       # Whether it is the server's name, and not the start of a password: an @ after it, a port that is not a number,

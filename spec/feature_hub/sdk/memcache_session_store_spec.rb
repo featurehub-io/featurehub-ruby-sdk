@@ -832,6 +832,17 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       end
     end
 
+    # feature-store.yaml redis_store.on_update: a remembered copy only wins if it is strictly newer
+    { "l" => true, "type" => "JSON", "strategies" => [{ "id" => "chago" }] }.each do |field, value|
+      it "is not all that is made up for: so is a full set that changed only a feature's #{field}" do
+        changed = ling.merge(field => value)
+        while_down { repository.notify("features", [changed, orm], "streaming") }
+        client.flush
+        repository.notify("feature", tofu, "streaming")
+        expect(stored).to contain_exactly(changed, orm, tofu)
+      end
+    end
+
     it "keeps a newer version that another process has stored since" do
       while_down { repository.notify("delete_feature", orm, "streaming") }
       seed([ling, feature("orm", 2)])
@@ -934,7 +945,7 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       %i[add set_cas].each do |command|
         allow(client).to receive(command).and_wrap_original do |original, *args, **options, &block|
           # Dalli's set, with which these tests seed the store, is a set_cas with 0
-          raise Dalli::NetworkError, "kohn kaen is offline" if broken && args[2] != 0
+          raise Dalli::NetworkError, "kohn kaen is offline" if broken && (command == :add || args[2] != 0)
 
           original.call(*args, **options, &block)
         end
@@ -951,6 +962,15 @@ RSpec.describe FeatureHub::Sdk::MemcacheSessionStore do
       end
       -> { broken = false }
     end
+  end
+
+  # feature-store.yaml redis_store.attach.on_error.never_filled
+  it "does not try a first set that is too large again" do
+    store
+    allow(client).to receive(:add).and_raise(Dalli::ValueOverMaxSize, "kwong")
+    config.repository.notify("features", [ling], "polling")
+    store.send(:refresh)
+    expect(client).to have_received(:add).once
   end
 
   describe "in read-only mode" do

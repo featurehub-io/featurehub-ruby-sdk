@@ -27,6 +27,8 @@ module FeatureHub
         @context = nil
         # counts the changes of context: after a change and a change back, the first and the last are not the same
         @change = 0
+        # how many contexts it has been given, whether or not they were used yet
+        @given = 0
         @etag = nil
         @stopped = false
         @sha_context = nil
@@ -54,6 +56,19 @@ module FeatureHub
         poll_with_interval
       end
 
+      # Whatever the interval. Those who ask while a request is being made share it.
+      def ask_again
+        # an application's own repository, which is being given features, is asking
+        return if @request_lock.mon_owned? || @context_lock.mon_owned?
+
+        started = now
+        last_request = @last_request
+        poll
+        return if @context_loaded || @stopped || @cancel || !@last_request.equal?(last_request)
+
+        wait_while(started) { |closed| fetch_newest(last_request, closed) }
+      end
+
       def update_interval(interval)
         @interval = interval
         if interval.zero?
@@ -68,21 +83,24 @@ module FeatureHub
 
       # Waits for the context's features, or those of a newer one if it changes again meanwhile. It returns sooner if
       # the request fails, this is closed, or it has waited as long as a request may take; features that arrive after
-      # that limit are still used.
-      def context_change(new_header)
+      # that limit are still used. A block says whether the context is still wanted: if not, it waits for the newer
+      # one's.
+      def context_change(new_header, &wanted)
         started = now
+        given = @task_lock.synchronize { @given += 1 }
         # It is held while a repository is given features. An application's own can be waiting for the caller meanwhile.
         unless enter_context_lock(started)
           @logger&.warn("featurehub: the repository is still being given features, so the context is built later")
-          return Thread.new { change_later(new_header) }
+          return Thread.new { change_later(new_header, given, &wanted) }
         end
 
         begin
-          changed = use_context(new_header)
+          changed = use_context(new_header, &wanted)
         ensure
           @context_lock.exit
         end
-        return if !changed && @context_loaded
+        # once it has been rejected there is nothing to wait for, and a listener told of that can be waiting for this
+        return if @stopped || (!changed && @context_loaded)
 
         # An application's own repository, which is being given features, is asking. A timer's request does not hold the
         # request lock, and must not wait for it here: whoever holds it could be waiting for this.
@@ -134,13 +152,23 @@ module FeatureHub
         true
       end
 
-      # Whoever built it no longer waits
-      def change_later(header)
+      # Whoever built it no longer waits. There can have been a later one by now, or another connection, which has it.
+      def change_later(header, given, &wanted)
         closed = @cancel
-        changed = use_context(header)
+        changed = @context_lock.synchronize do
+          while_connected { given == @given ? use_context(header, &wanted) : nil }
+        end
+        return if changed.nil?
+
         fetch_newest(changed ? nil : @last_request, closed) if changed || !@context_loaded
       rescue StandardError => e
         @logger&.error("featurehub: unable to fetch the features of a context: #{EdgeUrl.error_kind(e)}")
+      end
+
+      def while_connected(&)
+        return yield unless @connection && @repository.respond_to?(:while_connected)
+
+        @repository.while_connected(@connection, &)
       end
 
       # Does the work in a thread, as a request cannot be given up part way. The block is given whether this was already
@@ -166,13 +194,28 @@ module FeatureHub
       # Until a request for the newest context has ended, since the one given. Whoever else is waiting may make it.
       def fetch_newest(last_request, closed)
         loop do
-          @request_lock.synchronize do
+          return unless wait_for_request_lock
+
+          begin
             ended = @last_request && !@last_request.equal?(last_request)
             return if @context_loaded || ended || @stopped || (@cancel && !closed)
 
             fetch_context
+          ensure
+            @request_lock.exit
           end
         end
+      end
+
+      # Returns whether it is held. Once this has stopped for good there is nothing to wait for, and it can be held for
+      # as long as a listener that is told of that takes.
+      def wait_for_request_lock
+        until @request_lock.try_enter
+          return false if @stopped
+
+          sleep(0.01)
+        end
+        true
       end
 
       # Once closed, it fetches the features but does not start polling again
@@ -187,6 +230,9 @@ module FeatureHub
       # Returns whether it is a different context
       def use_context(new_header)
         @context_lock.synchronize do
+          # in one step with the change, as an older one can have been held up
+          return false if block_given? && !yield
+
           # together, so that they always agree on which is the current one
           @repository.context_changed(new_header) if @repository.respond_to?(:context_changed)
           # the repository may have been told of a change, and of a change back, that this was not
@@ -206,15 +252,17 @@ module FeatureHub
       end
 
       def poll_with_interval
-        return if active
-
         # deciding to make the request and making it are one step, or a context's could be made in between
-        @request_lock.synchronize do
+        return if active || !wait_for_request_lock
+
+        begin
           return unless @interval.zero? ? first_poll? : create_task?
 
           get_updates
 
           @task_lock.synchronize { @task&.execute } # could have been shutdown
+        ensure
+          @request_lock.exit
         end
       end
 
@@ -304,7 +352,7 @@ module FeatureHub
             success(resp, context, change, request)
           when 236
             success(resp, context, change, request)
-            notify_stale if stop_for(change, request) && !@cancel
+            notify_stale { request_ended(change) } if stop_for(change, request) && !@cancel
           when 400..499 # the key is not accepted, and asking again will not change that
             rejected(resp.status, change, request)
           when 503 # dacha busy
@@ -338,7 +386,7 @@ module FeatureHub
 
         @logger&.error("featurehub: API key rejected with status #{status}, stopping polling")
         # if closed, it is no longer the repository's connection
-        notify_failed("failed", "polling") unless closed
+        notify_failed("failed", "polling") { request_ended(change) } unless closed
       end
 
       def success(resp, context, change, request)

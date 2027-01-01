@@ -224,7 +224,7 @@ module FeatureHub
 
       def loaded_for?: (String header) -> bool
 
-      def context_changed: (String header) -> void
+      def context_changed: (String header) ?{ () -> bool } -> void
 
       def connection_failed?: -> bool
 
@@ -232,7 +232,9 @@ module FeatureHub
 
       def mark_environment_stale: -> void
 
-      def new_connection: -> void
+      def new_connection: -> Integer?
+
+      def connection_not_made: (?Integer? connection, ?detach: bool) -> void
 
       def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
     end
@@ -255,7 +257,11 @@ module FeatureHub
 
       attr_reader load_count: Integer
 
-      attr_reader connection: Integer
+      def connection: -> Integer
+
+      def newest_connection: -> Integer
+
+      def while_making: [T] (Integer connection) { () -> T } -> T
 
       def initialize: (apply_features: nil | ApplyFeatures) -> void
 
@@ -284,19 +290,33 @@ module FeatureHub
 
       def feature_hub_features: -> Array[FeatureState]?
 
+      def features_sent_alone: -> Hash[untyped, FeatureState]
+
       def connection_failed?: -> bool
 
       def environment_stale?: -> bool
 
       def mark_environment_stale: -> void
 
-      def new_connection: -> void
+      def new_connection: -> Integer?
+
+      def connection_not_made: (?Integer? connection, ?detach: bool) -> void
+
+      def connection_made: (Integer connection) -> void
+
+      def connection_superseded: -> void
 
       def connection_detached: -> void
 
+      def while_connected: [T] (Integer connection) { () -> T } -> T?
+
       def while_current: (String header, ?change: Integer?, ?connection: Integer?) { () -> void } -> bool
 
-      def connection_ended: (Integer connection, Symbol event) -> void
+      def connection_ended: (Integer connection, Symbol event) ?{ () -> void } -> void
+
+      def answered?: (String header) -> bool
+
+      def telling?: (Thread? thread) -> bool
 
       def add_connection_listener: (?untyped listener) ?{ (Symbol event) -> void } -> untyped
 
@@ -312,7 +332,9 @@ module FeatureHub
 
       def self.feature?: (untyped feature) -> bool
 
-      def mark_environment_stale_for: (String header, ?change: Integer?) -> bool
+      def self.store?: (untyped source) -> bool
+
+      def mark_environment_stale_for: (String header, ?change: Integer?, ?connection: Integer?) -> bool
 
       def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
     end
@@ -395,6 +417,8 @@ module FeatureHub
 
       def carry_on: (String header) -> void
 
+      def connected: (?Integer? connection) -> void
+
       def self.refresh: (untyped edge, ?untyped logger) -> void
     end
 
@@ -405,9 +429,13 @@ module FeatureHub
     end
 
     class OneUser
-      attr_accessor header: String?
+      attr_reader header: String?
 
       def initialize: () -> void
+
+      def turn: () -> Integer
+
+      def ask_for: (String header, Integer turn) -> bool
 
       def check: (String? user_key) -> void
     end

@@ -40,6 +40,9 @@ module FeatureHub
 
       def new_connection; end
 
+      # Called if it could not be made after all
+      def connection_not_made(_connection = nil, detach: false); end
+
       # Called with the header of a context that has been built, before its features are asked for
       def context_changed(_header); end
 
