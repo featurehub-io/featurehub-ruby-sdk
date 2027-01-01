@@ -104,12 +104,31 @@ module FeatureHub
     # Who a server-evaluated key is for: the user of the first context that is built, or nobody if it has no user key
     class OneUser
       # the header of the context as last built, for a connection made later; nil if there has been none
-      attr_accessor :header
+      attr_reader :header
 
       def initialize
         @lock = Mutex.new
+        @turns = @last_turn = 0
+        @header = nil
         @known = false
         @user_key = nil
+      end
+
+      # Which build this is, taken as it starts
+      def turn
+        @lock.synchronize { @turns += 1 }
+      end
+
+      # Returns false, having changed nothing, if a build that started later has asked for another context: a listener
+      # that is told of something during this one can have changed it again.
+      def ask_for(header, turn)
+        @lock.synchronize do
+          next false if turn < @last_turn && header != @header
+
+          @last_turn = [turn, @last_turn].max
+          @header = header
+          true
+        end
       end
 
       # Raises an ArgumentError if it is for someone else
@@ -470,18 +489,24 @@ module FeatureHub
 
         # nor need its own edge service be one of these
         edge_service.connected(connection) if edge_service.respond_to?(:connected)
-        header = @one_user.header
-        if header && edge_service.respond_to?(:carry_on)
-          # what the first request brings is this context's, before it is built again
+        carry_on(edge_service, connection) if edge_service.respond_to?(:carry_on)
+        edge_service
+      rescue StandardError
+        @repository.connection_not_made(connection) if @repository.respond_to?(:connection_not_made)
+        raise
+      end
+
+      # What the first request brings is this context's, before it is built again. If a listener is told of something
+      # meanwhile, and changes it, there is nothing yet to tell but this.
+      def carry_on(edge_service, connection)
+        header = nil
+        until header == @one_user.header
+          header = @one_user.header
           while_connected(connection) do
             @repository.context_changed(header) if @repository.respond_to?(:context_changed)
           end
           edge_service.carry_on(header)
         end
-        edge_service
-      rescue StandardError
-        @repository.connection_not_made(connection) if @repository.respond_to?(:connection_not_made)
-        raise
       end
 
       # What is made meanwhile is this connection's, though another thread can have replaced it already

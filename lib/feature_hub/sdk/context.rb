@@ -232,14 +232,17 @@ module FeatureHub
 
       # Raises an ArgumentError, and puts the attributes back as they were, if they are another user's
       def build
+        turn = @one_user&.turn
         edge = connection
         new_header = ContextHeader.x_featurehub_header(@attributes)
         # a connection that cannot be given a context says nothing about whose it is
         edge.check_context(new_header) if edge.respond_to?(:check_context)
         check_user
-        @one_user&.header = new_header
+        @one_user&.ask_for(new_header, turn)
         # one that was made meanwhile may have been given the last header
         edge = connection
+
+        return self if superseded?(new_header)
 
         if edge.nil?
           # it is closed, so the features held are not this context's unless it is the last one's
@@ -293,6 +296,19 @@ module FeatureHub
         edge.respond_to?(:current_context?) && !edge.current_context?("")
       end
 
+      # Whether the user's context has been changed again since this was built, by a listener that was told of something
+      # meanwhile, or by another thread. Then nobody is told of this one, until it is built again.
+      def superseded?(new_header)
+        return false if @one_user.nil? || @one_user.header == new_header
+
+        # unless it was these attributes that were changed
+        if ContextHeader.x_featurehub_header(@attributes) == new_header
+          @old_header = new_header
+          @told = nil
+        end
+        true
+      end
+
       def change_context(edge, new_header)
         # another context may have asked for the same since, or for its own
         knows_context = edge.respond_to?(:current_context?)
@@ -306,6 +322,9 @@ module FeatureHub
 
         # first, so that nothing for the last context can make it ready again
         @repo.context_changed(new_header) if @repo.respond_to?(:context_changed)
+        # an application's own can have changed it again
+        return if superseded?(new_header)
+
         # the SDK's own does this as the context changes: here, it could undo the arrival of the new features
         @repo.not_ready! unless current || @repo.respond_to?(:change_of)
         # if it is the current one, this waits for its features, or asks again if they could not be fetched

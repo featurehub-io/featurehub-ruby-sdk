@@ -526,6 +526,8 @@ config.register_raw_update_listener(MyAuditListener.new)
 
 Callbacks are dispatched asynchronously via `Concurrent::Future`, one at a time. One that takes long holds up your other listeners, but not a `RedisSessionStore` or `MemcacheSessionStore`. The `source` parameter will be `"streaming"`, `"polling"`, `"local-yaml"`, `"redis-store"`, `"memcache-store"`, or `"unknown"`.
 
+**A store of your own:** if you write one that gives features to `repository.notify`, end the name of its source with `-store`, such as `"my-cache-store"`. Features from any other source, except `"local-yaml"`, are taken to be what FeatureHub sent, so they could remove features that it did send, and would be written to your Redis or Memcache store.
+
 All listeners are closed automatically when `config.close` or `repository.close` is called.
 
 ## Changing features

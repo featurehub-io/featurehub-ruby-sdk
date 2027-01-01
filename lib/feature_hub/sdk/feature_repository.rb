@@ -7,12 +7,16 @@ module FeatureHub
   module Sdk
     # the core implementation of a feature repository
     class FeatureHubRepository < InternalFeatureRepository
-      # Updates from any other source are FeatureHub's
+      # A local file's
       YAML_SOURCES = %w[local-yaml local-yaml-store].freeze
-      STORE_SOURCES = (%w[redis-store memcache-store] + YAML_SOURCES).freeze
 
       # load_count changes whenever the features held are replaced by those of another context
       attr_reader :features, :load_count
+
+      # Whether features from this source are a store's, an application's own included, and not FeatureHub's
+      def self.store?(source)
+        source.to_s.end_with?("-store") || YAML_SOURCES.include?(source.to_s)
+      end
 
       # Edge always sends a version and a type, and a feature is of no use without them
       def self.feature?(feature)
@@ -466,13 +470,13 @@ module FeatureHub
 
           data = data.select { |feature| valid_feature?(feature, source) }
           # those held are from before a change of context, so nothing about them matters
-          update_features(data, only_source || @awaiting, !STORE_SOURCES.include?(source))
+          update_features(data, only_source || @awaiting, !self.class.store?(source))
           @awaiting = false
           @full_set = true
-          @feature_hub_current ||= !STORE_SOURCES.include?(source)
-          @answered = [@connection, @change] unless STORE_SOURCES.include?(source)
+          @feature_hub_current ||= !self.class.store?(source)
+          @answered = [@connection, @change] unless self.class.store?(source)
           # another process's features, from a shared store, came from FeatureHub too, but a file's did not
-          @feature_hub_set ||= !STORE_SOURCES.include?(source)
+          @feature_hub_set ||= !self.class.store?(source)
           @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
           @ready = true
           notify_raw_listeners_async { |l| l.process_updates(data, source) }
@@ -482,8 +486,8 @@ module FeatureHub
 
           # it cannot be mixed with features from before a change of context
           unless @awaiting
-            update_feature(data) unless STORE_SOURCES.include?(source) && out_of_date?(data, held_by_id)
-            note_sent_alone(data) unless @feature_hub_set || STORE_SOURCES.include?(source)
+            update_feature(data) unless self.class.store?(source) && out_of_date?(data, held_by_id)
+            note_sent_alone(data) unless @feature_hub_set || self.class.store?(source)
             @logger&.debug("[featurehubsdk] became ready through updates from #{source}") unless @ready
             @ready = true
           end
@@ -557,7 +561,8 @@ module FeatureHub
         kept = only_source || from_feature_hub ? [] : data.select { |feature| out_of_date?(feature, held) }
         kept_keys = kept.map { |feature| held[feature["id"]]["key"] }
         moved_keys = kept_keys.zip(kept).filter_map { |key, feature| key if key != feature["key"] }
-        data = (data - kept).reject { |feature| moved_keys.include?(feature["key"]) }
+        # what it has under a key that another feature was renamed to is from before that too
+        late, data = (data - kept).partition { |feature| moved_keys.include?(feature["key"]) }
 
         features = one_for_each_key(data, from_feature_hub)
         accepted = only_source || from_feature_hub ? features : accepted_from_store(features, held)
@@ -568,7 +573,7 @@ module FeatureHub
         end
 
         # a feature stays where it is if the store has it with a key from before it was renamed
-        rejected_keys = (features - accepted).map { |feature| (held[feature["id"]] || feature)["key"] }
+        rejected_keys = (late + features - accepted).map { |feature| (held[feature["id"]] || feature)["key"] }
         keys = (kept_keys + accepted.map { |feature| feature["key"] } + rejected_keys).to_set(&:to_sym)
         @features.to_a.each do |key, holder|
           holder.update_feature_state(nil) if holder.exists? && !keys.include?(key)
@@ -579,8 +584,9 @@ module FeatureHub
       # gives it a new version
       def out_of_date?(feature, held)
         other = held[feature["id"]]
-        @feature_hub_current && !other.nil? && other["version"] == feature["version"] &&
-          %w[key type].any? { |field| other[field] != feature[field] }
+        return false unless @feature_hub_current && other && other["version"] >= feature["version"]
+
+        other["key"] != feature["key"] || (other["version"] == feature["version"] && other["type"] != feature["type"])
       end
 
       # A shared store's features, without those that would undo a rename, or replace a newer feature that has the key

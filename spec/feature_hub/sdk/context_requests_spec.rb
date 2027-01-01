@@ -309,8 +309,9 @@ RSpec.describe "the requests of a server-evaluated context" do
 
     # conformance: new-context-single-update, repository.update_rule_new_context
     it "replace everything with the first full set for the new attributes, and nothing before it does" do
-      raw = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener, process_updates: nil, process_update: nil,
-                                                                       delete_feature: nil, close: nil)
+      raw = instance_double(FeatureHub::Sdk::RawUpdateFeatureListener, process_updates: nil, close: nil)
+      given = Queue.new
+      %i[process_update delete_feature].each { |name| allow(raw).to receive(name) { given << name } }
       context.country("isaan").build
       receivers.last.notify("features", [shop("isaan's", version: 9)])
       repository.register_raw_update_listener(raw)
@@ -319,9 +320,8 @@ RSpec.describe "the requests of a server-evaluated context" do
       receivers.last.notify("delete_feature", shop("tofu", version: 10))
       expect(repository.extract_feature_state.map { |held| held["value"] }).to eq(["isaan's"])
       expect(repository).not_to be_ready
-      wait_until { repository.settled_revision }
-      expect(raw).to have_received(:process_update).once
-      expect(raw).to have_received(:delete_feature).once
+      expect(Array.new(2) { given.pop(timeout: 5) }).to eq(%i[process_update delete_feature])
+      expect(given).to be_empty
       receivers.last.notify("features", [shop("bangkok's", version: 2)])
       expect(context.string("shop")).to eq("bangkok's")
       receivers.last.notify("feature", shop("tofu", version: 3))

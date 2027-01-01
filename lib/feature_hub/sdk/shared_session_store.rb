@@ -410,7 +410,7 @@ module FeatureHub
 
       # Runs one operation at a time, for updates from FeatureHub: not this store's own, nor another's
       def follow(source)
-        return if @read_only || FeatureHubRepository::STORE_SOURCES.include?(source)
+        return if @read_only || FeatureHubRepository.store?(source)
 
         @mutex.synchronize do
           next unless connected?

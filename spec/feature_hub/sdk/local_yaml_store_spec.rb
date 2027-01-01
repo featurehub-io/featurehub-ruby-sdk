@@ -94,8 +94,10 @@ RSpec.describe FeatureHub::Sdk::LocalYamlStore do
 
       def load_yaml
         with_yaml_file("flagValues:\n  chago: 1\n") { |path| FeatureHub::Sdk::LocalYamlStore.new(repository, path) }
-        sleep(0.01) until repository.settled_revision
       end
+
+      # listeners are told at once, so that it is known when they have not been
+      before { allow(Concurrent::Future).to receive(:execute) { |&block| block.call } }
 
       it "changes nothing if FeatureHub has sent its features, and says so" do
         shop("polling")

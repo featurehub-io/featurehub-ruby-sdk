@@ -330,6 +330,8 @@ module FeatureHub
 
       def self.feature?: (untyped feature) -> bool
 
+      def self.store?: (untyped source) -> bool
+
       def mark_environment_stale_for: (String header, ?change: Integer?, ?connection: Integer?) -> bool
 
       def notify_unless_changed: (Integer revision, Array[FeatureState] features, String source) -> bool
@@ -425,9 +427,13 @@ module FeatureHub
     end
 
     class OneUser
-      attr_accessor header: String?
+      attr_reader header: String?
 
       def initialize: () -> void
+
+      def turn: () -> Integer
+
+      def ask_for: (String header, Integer turn) -> bool
 
       def check: (String? user_key) -> void
     end
